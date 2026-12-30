@@ -1,0 +1,44 @@
+services:
+  tunnel-server:
+    build:
+      context: ./tunnel-server
+      dockerfile: Dockerfile
+    container_name: tunnel-server
+    restart: unless-stopped
+    ports:
+      # 容器内部监听 8443（非特权端口），宿主机 443 对外提供 WSS 隧道 + REST API
+      - "443:8443"
+      # 公网服务端口池（与 config.yml 中 port_start/port_end 一致，按需修改）
+      - "10000-10100:10000-10100"
+    command: ["-config", "/data/config.yml"]
+    volumes:
+      - tunnel-data:/data
+      # 启动前执行：cp tunnel-server/config.yml.example tunnel-server/config.yml
+      - ./tunnel-server/config.yml:/data/config.yml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--no-check-certificate", "-O", "/dev/null", "https://127.0.0.1:8443/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  tunnel-admin:
+    build:
+      context: ./tunnel-admin
+      dockerfile: Dockerfile
+    container_name: tunnel-admin
+    restart: unless-stopped
+    depends_on:
+      tunnel-server:
+        condition: service_healthy
+    ports:
+      # Web Admin SPA；同源反向代理 /api 与 /tunnel 到 tunnel-server
+      - "8080:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", -O /dev/null, "http://127.0.0.1:80/"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  tunnel-data:

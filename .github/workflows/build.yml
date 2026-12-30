@@ -1,0 +1,146 @@
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# Allow uploading artifacts to Release on tag pushes.
+permissions:
+  contents: write
+
+jobs:
+  # ---------- Verify: Go modules + Wails3 bindings + React frontend ----------
+  verify:
+    name: Verify (tunnel-client)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tunnel-client/desktop/frontend/package-lock.json
+      - name: Install wails3 CLI
+        run: |
+          go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Run verification script
+        run: bash tunnel-client/build/verify.sh
+
+  # ---------- CLI daemons: Linux (amd64/arm64/loong64) + Windows ----------
+  cli:
+    name: CLI binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Build CLI binaries (generates build-time TLS certificate)
+        run: bash tunnel-client/build/cli.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunnel-client-cli
+          path: tunnel-client/dist/*
+          if-no-files-found: error
+
+  # ---------- Windows desktop GUI: Wails3 + React (pure Go) ----------
+  desktop:
+    name: Desktop GUI (windows/amd64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tunnel-client/desktop/frontend/package-lock.json
+      - name: Install wails3 CLI
+        shell: bash
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0
+      - name: Build desktop GUI (generates build-time TLS certificate)
+        shell: pwsh
+        run: ./tunnel-client/build/gui.ps1
+      - name: Verify desktop binaries
+        shell: pwsh
+        run: |
+          if (-not (Test-Path tunnel-client/dist/TunnelFly.exe)) {
+            throw "Windows desktop GUI was not built"
+          }
+          if (-not (Test-Path tunnel-client/dist/tunnel-visitor-svc.exe)) {
+            throw "Privileged visitor service binary was not built"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunnel-client-desktop-windows-amd64
+          path: |
+            tunnel-client/dist/TunnelFly.exe
+            tunnel-client/dist/tunnel-visitor-svc.exe
+          if-no-files-found: error
+
+  # ---------- Tag release: one archive per binary + SHA256 checksums ----------
+  release:
+    name: Release (tag)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, cli, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Prepare release assets
+        run: |
+          cd artifacts
+          : > checksums.txt
+          # Desktop GUI and its privileged service ship together: the installer
+          # expects tunnel-visitor-svc.exe next to TunnelFly.exe.
+          if [ -f TunnelFly.exe ]; then
+            if [ -f tunnel-visitor-svc.exe ]; then
+              zip -j TunnelFly.zip TunnelFly.exe tunnel-visitor-svc.exe
+              rm -f TunnelFly.exe tunnel-visitor-svc.exe
+            else
+              zip -j TunnelFly.zip TunnelFly.exe
+              rm -f TunnelFly.exe
+            fi
+          fi
+          for f in *; do
+            [ -f "$f" ] || continue
+            [ "$f" = "checksums.txt" ] && continue
+            case "$f" in
+              *.exe)
+                zip -j "${f%.exe}.zip" "$f"
+                rm -f "$f"
+                ;;
+              *)
+                chmod +x "$f" 2>/dev/null || true
+                tar -czf "$f.tar.gz" "$f"
+                rm -f "$f"
+                ;;
+            esac
+          done
+          for f in *; do
+            [ -f "$f" ] || continue
+            [ "$f" = "checksums.txt" ] && continue
+            sha256sum "$f" >> checksums.txt
+          done
+          ls -la
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

@@ -1,0 +1,41 @@
+# TunnelFly 服务端配置文件示例（唯一配置来源）
+# 复制为 config.yml 后按需修改；未填写的项使用内置默认值
+# Docker Compose 挂载 ./config.yml 到容器 /data/config.yml，并以 -config /data/config.yml 启动
+
+# ---- 监听与 TLS ----
+# HTTP(S) / REST API / WSS 隧道统一监听地址
+listen: "0.0.0.0:8443"
+# TLS 证书与私钥；留空时自动在 db_path 同级的 certs/ 目录生成自签名证书
+cert_file: "/data/certs/server.crt"
+key_file: "/data/certs/server.key"
+# 对外公开的主机名/IP，用于自签名证书 SAN 与通知（Docker  compose 可设为公网域名）
+public_host: "localhost"
+
+# ---- 持久化 ----
+# SQLite 数据库路径
+db_path: "/data/tunnel-server.db"
+
+# ---- 公网服务端口池（模式 A：按服务映射公网端口）----
+port_start: 10000
+port_end: 10100
+
+# ---- 隧道运行参数 ----
+# 被控端心跳间隔
+heartbeat_interval: "15s"
+# 单客户端最大并发流
+max_streams_per_client: 10000
+
+# ---- 管理员与密钥 ----
+# 首次启动创建的管理员用户名
+admin_user: "admin"
+# 首次启动管理员密码；留空则随机生成并打印到启动日志
+admin_password: ""
+# JWT 签名密钥；留空则自动生成并持久化到 SQLite settings 表
+jwt_secret: ""
+
+# ---- 前后端分离（Web Admin 位于独立的 tunnel-admin 项目）----
+# 可选：托管已构建的 tunnel-admin/dist 静态目录；留空则服务端仅提供 REST + WSS API
+web_dir: ""
+# 可选：允许跨域访问 API 的前端来源列表；留空表示仅同源（由 nginx 反向代理）
+# 示例：["https://admin.example.com", "http://localhost:5173"]
+cors_origins: []

@@ -1,0 +1,6 @@
+pkg/
+bin/
+dist/
+*.exe
+agent.yaml
+visitor.yaml

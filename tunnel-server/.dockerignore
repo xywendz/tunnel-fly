@@ -1,0 +1,10 @@
+.git
+.gitignore
+*.md
+data/
+*.db
+*.db-shm
+*.db-wal
+bin/
+pkg/mod/
+pkg/sumdb/

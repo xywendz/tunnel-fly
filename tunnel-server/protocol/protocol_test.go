@@ -1,0 +1,74 @@
+package protocol
+
+import (
+	"bytes"
+	"net/netip"
+	"testing"
+)
+
+func TestStreamHeaderRoundTrip(t *testing.T) {
+	h := StreamHeader{
+		Protocol:  ProtoRawTCP,
+		Flags:     FlagRouteMode,
+		RequestID: 123456789,
+		ClientID:  7,
+		ServiceID: 42,
+	}
+	h.SetSource(netip.MustParseAddrPort("198.18.0.2:51000"))
+	h.SetDest(netip.MustParseAddrPort("192.168.1.10:22"))
+	buf, err := h.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(buf) != HeaderSize {
+		t.Fatalf("header size = %d", len(buf))
+	}
+	got, err := DecodeHeader(buf[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.IsRouteMode() || got.RequestID != h.RequestID || got.ClientID != 7 || got.ServiceID != 42 {
+		t.Fatalf("fields mismatch: %+v", got)
+	}
+	if got.SourceAddr().String() != "198.18.0.2" || got.SrcPort != 51000 {
+		t.Fatalf("source mismatch: %s:%d", got.SourceAddr(), got.SrcPort)
+	}
+	if got.DestAddr().String() != "192.168.1.10" || got.DstPort != 22 {
+		t.Fatalf("dest mismatch: %s:%d", got.DestAddr(), got.DstPort)
+	}
+	buf[20] ^= 0xff
+	if _, err := DecodeHeader(buf[:]); err == nil {
+		t.Fatal("expected CRC32 error on tampered header")
+	}
+}
+
+func TestAckRoundTrip(t *testing.T) {
+	var b bytes.Buffer
+	if err := WriteAck(&b, 0); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := ReadAck(&b); err != nil || code != 0 {
+		t.Fatalf("ok ack: code=%d err=%v", code, err)
+	}
+	if err := WriteAck(&b, ErrRouteNotAllowed); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := ReadAck(&b); err != nil || code != ErrRouteNotAllowed {
+		t.Fatalf("err ack: code=%d err=%v", code, err)
+	}
+}
+
+func TestControlMessageRoundTrip(t *testing.T) {
+	var b bytes.Buffer
+	want := Message{Type: "VISITOR_HELLO_ACK", ClientID: 3, Routes: []Route{{RouteID: 9, CIDR: "192.168.1.0/24", PortPolicy: "all"}}}
+	if err := WriteMessage(&b, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadMessage(&b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Type != want.Type || len(got.Routes) != 1 || got.Routes[0].RouteID != 9 {
+		t.Fatalf("control msg mismatch: %+v", got)
+	}
+}

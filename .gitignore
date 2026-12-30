@@ -1,0 +1,17 @@
+# Build artifacts
+bin/
+*.exe
+*.db
+*.db-shm
+*.db-wal
+data/
+
+# Frontend dependencies (built dist folders are committed for go:embed)
+node_modules/
+
+# Go module caches accidentally created inside project trees
+pkg/mod/
+pkg/sumdb/
+
+# Wails3 task cache
+.task/

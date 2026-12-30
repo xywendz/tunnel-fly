@@ -1,0 +1,99 @@
+# Build the Windows Wails3 desktop GUI (TunnelFly.exe).
+# Pure Go on Windows: CGO_ENABLED=0, no mingw-w64 gcc needed.
+# NOTE: keep this script ASCII-only. Windows PowerShell 5.1 decodes BOM-less
+# UTF-8 .ps1 files as ANSI, which corrupts non-ASCII text and breaks parsing.
+$ErrorActionPreference = "Stop"
+$root = Join-Path (Join-Path $PSScriptRoot "..") "."
+Set-Location (Resolve-Path $root)
+
+$env:GOWORK = "off"
+$env:CGO_ENABLED = "0"
+$env:GOOS = "windows"
+$arch = if ($env:GOARCH_TARGET) { $env:GOARCH_TARGET } else { "amd64" }
+$env:GOARCH = $arch
+
+Write-Host "==> Generating build-time TLS certificate"
+go run ./build/gencert
+if ($LASTEXITCODE -ne 0) { throw "gencert failed" }
+
+$version = "dev"
+try { $version = (git describe --tags --always 2>$null).Trim() }
+catch { }
+if (-not $version) { $version = "dev" }
+
+$desktop = Join-Path (Get-Location) "desktop"
+$dist = Join-Path (Get-Location) "dist"
+New-Item -ItemType Directory -Force -Path $dist | Out-Null
+$output = if ($arch -eq "amd64") {
+    Join-Path $dist "TunnelFly.exe"
+} else {
+    Join-Path $dist "TunnelFly-windows-$arch.exe"
+}
+
+Push-Location $desktop
+try {
+    # ---- 1. Generate Wails3 bindings from the Go services ----
+    Write-Host "==> Generating Wails3 bindings"
+    wails3 generate bindings
+    if ($LASTEXITCODE -ne 0) { throw "wails3 generate bindings failed" }
+
+    # ---- 2. Build the React frontend embedded via //go:embed all:frontend/dist ----
+    Write-Host "==> Building frontend"
+    Push-Location frontend
+    try {
+        npm ci --no-audit --no-fund
+        if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+        npm run build
+        if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+    }
+    finally { Pop-Location }
+
+    # ---- 3. Windows icon / manifest / version info as a linked .syso ----
+    $syso = "rsrc_windows_$arch.syso"
+    Write-Host "==> Generating Windows resource: $syso"
+    wails3 generate syso `
+        -icon build/windows/icon.ico `
+        -manifest build/windows/wails.exe.manifest `
+        -info build/windows/info.json `
+        -arch $arch -out $syso
+    if ($LASTEXITCODE -ne 0) { throw "wails3 generate syso failed" }
+
+    # ---- 4. Pure-Go build of the GUI entry ----
+    Write-Host "==> Building $output"
+    go build -trimpath -ldflags "-s -w -H windowsgui -X tunnel-fly-desktop/internal/selfupdate.Version=$version" -o $output .
+    if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+}
+finally {
+    Remove-Item -Force rsrc_windows_*.syso -ErrorAction SilentlyContinue
+    Pop-Location
+}
+
+# ---- 5. Guard against linking a stub instead of the wails3 GUI ----
+$buildInfo = (go version -m $output) -join "`n"
+if ($buildInfo -notmatch "github.com/wailsapp/wails/v3") {
+    Remove-Item -Force $output
+    throw "The binary does not contain the wails3 GUI entry. Check the build tags in desktop/."
+}
+
+$sizeMB = [math]::Round((Get-Item $output).Length / 1MB, 1)
+Write-Host "Built $output ($sizeMB MB, pure Go / CGO_ENABLED=0, windows/$arch)"
+
+# ---- 6. Ship the privileged visitor service next to the GUI ----
+# The GUI's service installer expects tunnel-visitor-svc.exe in its own folder.
+$svcOut = if ($arch -eq "amd64") {
+    Join-Path $dist "tunnel-visitor-svc.exe"
+} else {
+    Join-Path $dist "tunnel-visitor-svc-windows-$arch.exe"
+}
+$cliOut = Join-Path $dist "tunnel-visitor-svc-windows-$arch.exe"
+if (-not (Test-Path $svcOut)) {
+    if (Test-Path $cliOut) {
+        Copy-Item -Force $cliOut $svcOut
+    }
+    else {
+        Write-Host "==> Building $svcOut"
+        go build -trimpath -ldflags "-s -w" -o $svcOut ./cmd/tunnel-visitor-svc
+        if ($LASTEXITCODE -ne 0) { throw "go build tunnel-visitor-svc failed" }
+    }
+}
+Write-Host "Privileged service binary ready: $svcOut"

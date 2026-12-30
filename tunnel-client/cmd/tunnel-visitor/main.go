@@ -1,0 +1,44 @@
+// Command tunnel-visitor is the Linux/麒麟 visitor daemon (host traffic proxy).
+// Windows uses tunnel-visitor-svc (LocalSystem service) + Wails3 GUI.
+package main
+
+import (
+	"flag"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"tunnel-client/pkg/visitor"
+)
+
+func main() {
+	configPath := flag.String("config", "/etc/tunnel-fly/visitor.yaml", "path to visitor.yaml")
+	flag.Parse()
+	if len(flag.Args()) > 0 && flag.Args()[0] == "cleanup-routes" {
+		if err := visitor.CleanupRoutesFromFile(); err != nil {
+			slog.Warn("cleanup routes", "err", err)
+		}
+		return
+	}
+	cfg, err := visitor.LoadConfig(*configPath)
+	if err != nil {
+		slog.Error("load config failed", "err", err)
+		os.Exit(1)
+	}
+	e, err := visitor.New(cfg)
+	if err != nil {
+		slog.Error("init visitor failed", "err", err)
+		os.Exit(1)
+	}
+	if err := e.Start(); err != nil {
+		slog.Error("start visitor failed", "err", err)
+		os.Exit(1)
+	}
+	slog.Info("visitor started", "server", cfg.Server.Address, "mode", cfg.Mode)
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	<-ch
+	_ = e.Stop()
+	slog.Info("visitor stopped")
+}

@@ -1,0 +1,19 @@
+server:
+  address: "wss://tunnel.example.com:443"
+auth:
+  username: "ops"
+  password: "${TUNNEL_PASSWORD}"
+  token: "${TUNNEL_TOKEN}"
+mode: "host_proxy"
+tun:
+  name: "tunnel-fly"
+  virtual_ip: "198.18.0.2/15"
+  mtu: 1420
+  conflict_policy: "reject"
+  fail_closed: true
+limits:
+  max_streams: 256
+  new_streams_per_sec: 50
+logging:
+  level: info
+  file: "/var/log/tunnel-fly/visitor.log"
