@@ -37,9 +37,16 @@ build windows amd64 cmd/tunnel-agent     tunnel-agent-windows-amd64.exe
 build windows amd64 cmd/tunnel-visitor-svc tunnel-visitor-svc-windows-amd64.exe "-X main.serviceVersion=$VERSION"
 
 # WinTUN's DLL is loaded from the service executable's directory (or System32),
-# so it must be shipped side-by-side with tunnel-visitor-svc*.exe.
+# so it must be shipped side-by-side with tunnel-visitor-svc*.exe. Skip copying
+# when the content is unchanged: Windows locks a mapped wintun.dll while the
+# service is running, so a redundant copy would fail with "file in use".
 if [ -f internal/visitor/wintun/wintun-amd64.dll ]; then
-  cp -f internal/visitor/wintun/wintun-amd64.dll dist/wintun.dll
+  if ! cmp -s internal/visitor/wintun/wintun-amd64.dll dist/wintun.dll; then
+    cp -f internal/visitor/wintun/wintun-amd64.dll dist/wintun.dll || {
+      echo "ERROR: cannot replace dist/wintun.dll (in use by another process). Stop TunnelFlyVisitor service first (sc.exe stop TunnelFlyVisitor)." >&2
+      exit 1
+    }
+  fi
 else
   echo "ERROR: missing internal/visitor/wintun/wintun-amd64.dll" >&2
   exit 1

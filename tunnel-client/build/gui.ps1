@@ -85,16 +85,43 @@ $svcOut = if ($arch -eq "amd64") {
 } else {
     Join-Path $dist "tunnel-visitor-svc-windows-$arch.exe"
 }
-$cliOut = Join-Path $dist "tunnel-visitor-svc-windows-$arch.exe"
-if (-not (Test-Path $svcOut)) {
-    if (Test-Path $cliOut) {
-        Copy-Item -Force $cliOut $svcOut
+# Windows locks an executable / mapped DLL while the TunnelFlyVisitor service
+# is running from dist/. Retry only when the failure is a file-in-use error;
+# real compile errors are rethrown immediately.
+function Invoke-WithFileLockRetry {
+    param([string]$Target, [scriptblock]$Action)
+    $lastErr = $null
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        try {
+            & $Action
+            return
+        }
+        catch {
+            $lastErr = $_
+            if ($lastErr.Exception.Message -notmatch '(?i)(in use|being used by another process|access is denied|sharing violation)') {
+                throw
+            }
+            if ($attempt -eq 0) {
+                Write-Host "==> $Target is in use; stopping TunnelFlyVisitor service to update it"
+                # Best effort: stopping the LocalSystem service releases exe/DLL locks.
+                & sc.exe stop TunnelFlyVisitor 2>$null | Out-Null
+                Start-Sleep -Seconds 2
+            }
+            else {
+                Start-Sleep -Seconds 1
+            }
+        }
     }
-    else {
-        Write-Host "==> Building $svcOut"
-        go build -trimpath -ldflags "-s -w -X main.serviceVersion=$version" -o $svcOut ./cmd/tunnel-visitor-svc
-        if ($LASTEXITCODE -ne 0) { throw "go build tunnel-visitor-svc failed" }
-    }
+    throw "Cannot replace $Target (in use by another process). Stop the TunnelFlyVisitor service ('sc.exe stop TunnelFlyVisitor' as Administrator, or click 'Stop privileged service' in the GUI) and close any running TunnelFly processes, then re-run. Details: $($lastErr.Exception.Message)"
+}
+
+# Always rebuild the privileged service so its auth protocol version matches
+# the GUI. Reusing an old dist/tunnel-visitor-svc.exe left the service running
+# pre-host_id code after an upgrade and made every visitor login fail.
+Write-Host "==> Building $svcOut"
+Invoke-WithFileLockRetry -Target $svcOut -Action {
+    go build -trimpath -ldflags "-s -w -X main.serviceVersion=$version" -o $svcOut ./cmd/tunnel-visitor-svc
+    if ($LASTEXITCODE -ne 0) { throw "go build tunnel-visitor-svc failed (exit $LASTEXITCODE)" }
 }
 Write-Host "Privileged service binary ready: $svcOut"
 
@@ -102,6 +129,8 @@ Write-Host "Privileged service binary ready: $svcOut"
 # golang.zx2c4.com/wintun loads "wintun.dll" from the service executable's
 # directory (or System32) via LoadLibraryEx. The service also embeds the DLL
 # and extracts it on startup, but shipping it avoids any first-run write.
+# Skip the copy if the DLL is unchanged so a running service never blocks the
+# build; only stop the service when a real DLL upgrade requires replacement.
 $wintunSrc = if ($arch -eq "arm64") {
     Join-Path (Get-Location) "internal/visitor/wintun/wintun-arm64.dll"
 } else {
@@ -111,5 +140,21 @@ $wintunOut = Join-Path $dist "wintun.dll"
 if (-not (Test-Path $wintunSrc)) {
     throw "WinTUN DLL missing: $wintunSrc"
 }
-Copy-Item -Force $wintunSrc $wintunOut
+$srcHash = (Get-FileHash -Algorithm SHA256 -Path $wintunSrc).Hash
+$needCopy = $true
+if (Test-Path $wintunOut) {
+    try {
+        if ((Get-FileHash -Algorithm SHA256 -Path $wintunOut).Hash -eq $srcHash) {
+            $needCopy = $false
+        }
+    }
+    catch {
+        # Destination is locked; let Invoke-WithFileLockRetry handle it.
+    }
+}
+if ($needCopy) {
+    Invoke-WithFileLockRetry -Target $wintunOut -Action {
+        Copy-Item -Force $wintunSrc $wintunOut -ErrorAction Stop
+    }
+}
 Write-Host "WinTUN DLL ready: $wintunOut"

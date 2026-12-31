@@ -35,8 +35,16 @@ if not exist "..\internal\visitor\wintun\wintun-amd64.dll" (
   echo Missing WinTUN DLL: ..\internal\visitor\wintun\wintun-amd64.dll
   exit /b 1
 )
-copy /Y "..\internal\visitor\wintun\wintun-amd64.dll" "bin\wintun.dll" >nul
-if errorlevel 1 exit /b 1
+rem Skip the copy when the DLL is unchanged: Windows locks a mapped wintun.dll
+rem while the service is running, so a redundant copy would fail as "file in use".
+fc /B "..\internal\visitor\wintun\wintun-amd64.dll" "bin\wintun.dll" >nul 2>nul
+if errorlevel 1 (
+  copy /Y "..\internal\visitor\wintun\wintun-amd64.dll" "bin\wintun.dll" >nul
+  if errorlevel 1 (
+    echo Cannot replace bin\wintun.dll: file is in use. Stop TunnelFlyVisitor service first.
+    exit /b 1
+  )
+)
 
 echo Done: bin\TunnelFly.exe + bin\tunnel-visitor-svc.exe + bin\wintun.dll
 endlocal
