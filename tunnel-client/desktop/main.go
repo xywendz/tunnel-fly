@@ -51,6 +51,7 @@ func main() {
 	sysSvc.setApp(app)
 	agentSvc.setApp(app)
 	agentSvc.setSystem(sysSvc)
+	visitorSvc.setApp(app)
 	visitorSvc.setSystem(sysSvc)
 	sysSvc.onLogin = agentSvc.startAfterLogin
 	sysSvc.onLogout = agentSvc.Stop

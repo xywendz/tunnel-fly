@@ -61,6 +61,7 @@ button, input, select { font: inherit; color: inherit; }
   border: 1px solid var(--border); background: var(--surface-alt); color: var(--muted);
 }
 .status-pill.ok { background: #dcfce7; border-color: #bbf7d0; color: #15803d; }
+.status-pill.warn { background: #fef3c7; border-color: #fde68a; color: #b45309; }
 .status-pill.err { background: #fee2e2; border-color: #fecaca; color: #b91c1c; }
 .status-pill.link { cursor: pointer; }
 .status-pill.link:hover { border-color: var(--primary); }

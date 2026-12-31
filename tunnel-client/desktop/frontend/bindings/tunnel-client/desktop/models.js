@@ -198,6 +198,13 @@ export class ServiceResult {
              */
             this["routes"] = undefined;
         }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string[] | undefined}
+             */
+            this["logs"] = undefined;
+        }
 
         Object.assign(this, $$source);
     }

@@ -63,9 +63,9 @@ func (s *AgentService) Status() ControlledEndStatus {
 		} else {
 			st.Error = s.agent.LastError()
 			if st.Error != "" {
-				st.Detail = "连接失败：" + st.Error
+				st.Detail = st.Error
 			} else {
-				st.Detail = "连接中（请核对服务端地址、登录凭据与 token）"
+				st.Detail = "连接中（正在自动重连）"
 			}
 		}
 	}
@@ -162,6 +162,7 @@ func (s *AgentService) start(end ControlledEnd, epoch uint64) error {
 	if app != nil {
 		a.SetLogger(slog.New(slog.NewTextHandler(&eventWriter{app: app, tag: "Agent[" + name + "]"}, nil)))
 	}
+	s.emit("[Agent] 正在启动被控端")
 	a.Start()
 	// Verify the agent actually registered on the server before reporting
 	// success. Otherwise the GUI would say "已启动" while the server's client
@@ -169,6 +170,7 @@ func (s *AgentService) start(end ControlledEnd, epoch uint64) error {
 	// s.mu while waiting so Status() polling stays responsive.
 	if err := a.WaitConnected(8 * time.Second); err != nil {
 		a.Stop()
+		s.emit("[Agent] 被控端启动失败: " + err.Error())
 		return fmt.Errorf("被控端连接服务端失败: %w", err)
 	}
 	s.mu.Lock()

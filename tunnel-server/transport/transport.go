@@ -95,6 +95,25 @@ func Upgrader() websocket.Upgrader {
 	}
 }
 
+const (
+	// KeepAliveInterval is how often yamux probes the peer. The interval must
+	// stay below typical NAT/idle timeouts; unstable links may temporarily
+	// delay or drop a probe.
+	KeepAliveInterval = 15 * time.Second
+	// ConnectionWriteTimeout is how long yamux waits for a send/PONG before
+	// tearing down the session. A short value (e.g. 10s) kills healthy tunnels
+	// during brief network jitter, so tolerate multi-second stalls.
+	ConnectionWriteTimeout = 60 * time.Second
+)
+
+func yamuxConfig() *yamux.Config {
+	cfg := yamux.DefaultConfig()
+	cfg.KeepAliveInterval = KeepAliveInterval
+	cfg.ConnectionWriteTimeout = ConnectionWriteTimeout
+	cfg.LogOutput = io.Discard
+	return cfg
+}
+
 // DialWSS dials a wss:// endpoint and returns a yamux session with the given role.
 func DialWSS(rawURL, authHeader string, tlsCfg *tls.Config, isClient bool) (*yamux.Session, net.Conn, error) {
 	u, err := url.Parse(rawURL)
@@ -119,10 +138,7 @@ func DialWSS(rawURL, authHeader string, tlsCfg *tls.Config, isClient bool) (*yam
 		return nil, nil, err
 	}
 	conn := NewWSConn(ws)
-	cfg := yamux.DefaultConfig()
-	cfg.KeepAliveInterval = 15 * time.Second
-	cfg.ConnectionWriteTimeout = 10 * time.Second
-	cfg.LogOutput = io.Discard
+	cfg := yamuxConfig()
 	var sess *yamux.Session
 	if isClient {
 		sess, err = yamux.Client(conn, cfg)
@@ -137,11 +153,7 @@ func DialWSS(rawURL, authHeader string, tlsCfg *tls.Config, isClient bool) (*yam
 }
 
 func ServerSession(conn net.Conn) (*yamux.Session, error) {
-	cfg := yamux.DefaultConfig()
-	cfg.KeepAliveInterval = 15 * time.Second
-	cfg.ConnectionWriteTimeout = 10 * time.Second
-	cfg.LogOutput = io.Discard
-	return yamux.Server(conn, cfg)
+	return yamux.Server(conn, yamuxConfig())
 }
 
 // HTTPBase converts a wss:// server address into an https:// base for REST login.

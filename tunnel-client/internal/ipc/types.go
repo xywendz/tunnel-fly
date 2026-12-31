@@ -34,6 +34,7 @@ type Config struct {
 	Username         string          `json:"username"`
 	Password         string          `json:"password"`
 	Token            string          `json:"token"`
+	TargetID         string          `json:"target_id,omitempty"`
 	Mode             string          `json:"mode"`
 	TunName          string          `json:"tun_name"`
 	VirtualIP        string          `json:"virtual_ip"`
@@ -82,10 +83,13 @@ func (c *Config) ToVisitorConfig() (*visitor.Config, error) {
 type Request struct {
 	Action string  `json:"action"`
 	Config *Config `json:"config,omitempty"`
+	Since  uint64  `json:"since,omitempty"` // log cursor for incremental forwarding
 }
 
 type Status struct {
 	Running    bool     `json:"running"`
+	Connected  bool     `json:"connected,omitempty"`
+	TargetID   string   `json:"target_id,omitempty"`
 	Mode       string   `json:"mode,omitempty"`
 	Server     string   `json:"server,omitempty"`
 	RouteCount int      `json:"route_count,omitempty"`
@@ -98,6 +102,8 @@ type Response struct {
 	Message string           `json:"message,omitempty"`
 	Status  *Status          `json:"status,omitempty"`
 	Routes  []protocol.Route `json:"routes,omitempty"`
+	Logs    []string         `json:"logs,omitempty"`
+	LogSeq  uint64           `json:"log_seq,omitempty"`
 }
 
 // Client is a single named-pipe IPC connection.

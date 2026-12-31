@@ -5,7 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"tunnel-client/internal/ipc"
 )
@@ -13,12 +16,36 @@ import (
 // VisitorService controls the privileged LocalSystem visitor service over the
 // local named pipe. The GUI itself never requires administrator privileges.
 type VisitorService struct {
-	sys *SystemService
+	sys    *SystemService
+	app    *application.App
+	mu     sync.Mutex
+	logSeq uint64
 }
 
 func (s *VisitorService) setSystem(sys *SystemService) { s.sys = sys }
+func (s *VisitorService) setApp(app *application.App)  { s.app = app }
 
-func callIPC(req ipc.Request) ServiceResult {
+// call sends an IPC request with the current log cursor and forwards any new
+// service log lines to the GUI's "实时日志" event stream.
+func (s *VisitorService) call(req ipc.Request) ServiceResult {
+	s.mu.Lock()
+	req.Since = s.logSeq
+	s.mu.Unlock()
+	res, seq := callIPC(req)
+	s.mu.Lock()
+	if seq > s.logSeq {
+		s.logSeq = seq
+	}
+	s.mu.Unlock()
+	if len(res.Logs) > 0 && s.app != nil {
+		for _, line := range res.Logs {
+			s.app.Event.Emit("log", "[Visitor] "+line)
+		}
+	}
+	return res
+}
+
+func callIPC(req ipc.Request) (ServiceResult, uint64) {
 	// The privileged service's named pipe is briefly unavailable while it is
 	// being installed/restarted (e.g. right after "一键安装服务"). Retry
 	// transient failures and never surface the raw "No process is on the other
@@ -33,16 +60,17 @@ func callIPC(req ipc.Request) ServiceResult {
 				return ServiceResult{
 					OK: resp.OK, Message: resp.Message,
 					Status: resp.Status, Routes: resp.Routes,
-				}
+					Logs: resp.Logs,
+				}, resp.LogSeq
 			}
 			lastErr = callErr
 			if !ipc.IsTransientPipeError(callErr) {
-				return ServiceResult{OK: false, Message: fmt.Sprintf("IPC 调用失败: %v", callErr)}
+				return ServiceResult{OK: false, Message: fmt.Sprintf("IPC 调用失败: %v", callErr)}, 0
 			}
 		} else {
 			lastErr = err
 			if !ipc.IsTransientPipeError(err) {
-				return ServiceResult{OK: false, Message: "无法连接特权服务 TunnelFlyVisitor：" + err.Error()}
+				return ServiceResult{OK: false, Message: "无法连接特权服务 TunnelFlyVisitor：" + err.Error()}, 0
 			}
 		}
 		time.Sleep(150 * time.Millisecond)
@@ -51,11 +79,11 @@ func callIPC(req ipc.Request) ServiceResult {
 	if lastErr != nil {
 		msg += "（" + lastErr.Error() + "）"
 	}
-	return ServiceResult{OK: false, Message: msg}
+	return ServiceResult{OK: false, Message: msg}, 0
 }
 
 func (s *VisitorService) GetStatus() ServiceResult {
-	return callIPC(ipc.Request{Action: "status"})
+	return s.call(ipc.Request{Action: "status"})
 }
 
 // StartTarget connects the visitor to the named controlled end selected on the
@@ -90,6 +118,7 @@ func (s *VisitorService) StartTarget(targetID string) ServiceResult {
 		Username:           snap.username,
 		Password:           snap.password,
 		Token:              token,
+		TargetID:           targetID,
 		Mode:               vc.Mode,
 		TunName:            vc.TunName,
 		VirtualIP:          vc.VirtualIP,
@@ -102,15 +131,15 @@ func (s *VisitorService) StartTarget(targetID string) ServiceResult {
 	for _, ll := range vc.LocalListeners {
 		cfg.LocalListeners = append(cfg.LocalListeners, ipc.LocalListener{Listen: ll.Listen, Target: ll.Target})
 	}
-	return callIPC(ipc.Request{Action: "start", Config: cfg})
+	return s.call(ipc.Request{Action: "start", Config: cfg})
 }
 
 func (s *VisitorService) Stop() ServiceResult {
-	return callIPC(ipc.Request{Action: "stop"})
+	return s.call(ipc.Request{Action: "stop"})
 }
 
 func (s *VisitorService) CleanupRoutes() ServiceResult {
-	return callIPC(ipc.Request{Action: "cleanup_routes"})
+	return s.call(ipc.Request{Action: "cleanup_routes"})
 }
 
 // InstallCommand returns an elevated command to (re)install and start the

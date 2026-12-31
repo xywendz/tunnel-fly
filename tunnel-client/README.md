@@ -85,6 +85,8 @@ cd desktop && build-desktop.bat
 
 **Windows 访问端特权服务**：GUI 通过命名管道 `\\.\pipe\tunnel-fly-visitor` 控制 LocalSystem 服务 `TunnelFlyVisitor`。若启动代理报 `open visitor service pipe ... The system cannot find the file specified`，说明该服务未安装或未运行；在「访问端」页面点击「一键安装服务」（触发 UAC），或以管理员身份执行页面显示的 `sc.exe create/start` 命令。请确保 `tunnel-visitor-svc.exe`、`TunnelFly.exe` 与 `wintun.dll`（官方 WireGuard WinTUN 0.14.1，与系统架构匹配）位于同一目录；服务正常后 IPC 状态会显示「IPC 已连接」。若报 `Error loading wintun.dll DLL: The specified module could not be found`，可将 `internal/visitor/wintun/wintun-amd64.dll`（或 arm64 版）复制为服务目录下的 `wintun.dll` 后重试连接（无需重启服务）；特权服务启动时也会自动从内嵌资源释放该 DLL，并在 LocalSystem 权限下自动安装 WinTUN 驱动。
 
+**WinTUN DLL 的源码与打包关系**：`internal/visitor/wintun/wintun-amd64.dll`、`wintun-arm64.dll`（官方 WireGuard WinTUN 0.14.1 签名版及 LICENSE）随源码纳入版本控制，并通过 `//go:embed` 内嵌到 Windows 特权服务中（缺失时自动释放到服务 exe 目录）；`dist/` 属于被 `.gitignore` 忽略的构建产物，其中的 `wintun.dll` 由 `build/cli.sh` / `build/gui.ps1` / `desktop/build-desktop.bat` 自动从上述源码目录复制生成，**不需要也不应该提交 `dist/wintun.dll`**。CI 发布时会将 `wintun.dll` 与 `TunnelFly.exe`、`tunnel-visitor-svc.exe` 一起打包进 `TunnelFly.zip` 及服务压缩包。
+
 **内嵌 TLS 证书**：`build/cli.sh`、`build/gui.ps1`、`build/verify.sh` 在编译前自动运行 `go run ./build/gencert`，首次生成一对 CA 与 CA 签名的服务端证书（写入 `tunnel-client/internal/transport/certs/ca.crt` 与 `tunnel-server/certs/`），后续构建复用同一套证书以保证客户端与服务端匹配（需要轮换时执行 `go run ./build/gencert -force` 并同步重新构建服务端与客户端）。CA 通过 `//go:embed` 打包进所有客户端二进制，`transport.ClientTLSConfig` 校验证书链但不校验主机名，因此客户端只需填写服务端地址，无需 `ca_file` 或 `insecure_skip_verify`；服务端默认内嵌同一套证书（可用 `TUNNEL_PUBLIC_HOST` 增加 SAN）。
 
 一键构建与校验（输出到 `tunnel-client/dist/`）：
@@ -97,3 +99,107 @@ bash build/verify.sh    # Go/vet/test、Wails bindings、前端构建、交叉�
 ```
 
 GitHub Actions 工作流位于仓库根目录 `.github/workflows/build.yml`，触发 `push tags v*` / `PR` / `workflow_dispatch`，发布时生成各平台归档与 `checksums.txt`。更详细的主机代理方案见 `docs/05-访问端主机流量代理技术方案.md`。
+
+## 四、Linux / 麒麟 被控端 Agent systemd 服务部署
+
+被控端 Agent **零特权**：无需 root、TUN 设备、IP 转发或额外 Linux capability，只需能够出站连接服务端 `wss://...:443` 并拨号声明的内网目标。推荐以专用非特权用户 + systemd 服务常驻运行，断线后自动重连。
+
+### 1. 安装二进制
+
+```bash
+# 在仓库根目录构建（或在 CI/发布产物中下载对应架构的 tunnel-agent-linux-<arch>）
+bash tunnel-client/build/cli.sh
+sudo install -m 0755 tunnel-client/dist/tunnel-agent-linux-amd64 /usr/local/bin/tunnel-agent
+# arm64 / loong64 请选择 tunnel-agent-linux-arm64 / tunnel-agent-linux-loong64
+```
+
+### 2. 创建专用用户与配置目录
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin tunnel-fly
+sudo mkdir -p /etc/tunnel-fly
+sudo chown root:tunnel-fly /etc/tunnel-fly
+sudo chmod 0750 /etc/tunnel-fly
+```
+
+编辑 `/etc/tunnel-fly/agent.yaml`（密码和配对 token 通过环境变量注入，避免明文落盘；`${VAR}` 由 Agent 启动时从进程环境变量展开）：
+
+```yaml
+server:
+  address: "wss://tunnel.example.com:443"
+auth:
+  username: "ops"
+  password: "${TUNNEL_PASSWORD}"
+  token: "${TUNNEL_TOKEN}"
+client:
+  name: "kylin-workstation-01"
+  heartbeat_interval: 15s
+  reconnect_min: 1s
+  reconnect_max: 30s
+routes:
+  - name: "office-lan"
+    cidr: "192.168.1.0/24"
+    port_policy: allow
+    ports: "22,80,443,8080,3389"
+    enabled: true
+```
+
+将凭据写入仅 root 可读的 `/etc/tunnel-fly/agent.env`（`token` 由被控端自行设定并在登录时上报服务端登记绑定，访问端输入同一 token 即可连接）：
+
+```bash
+sudo tee /etc/tunnel-fly/agent.env >/dev/null <<'EOF'
+TUNNEL_PASSWORD=your-login-password
+TUNNEL_TOKEN=tkn_replace_with_a_random_secret
+EOF
+sudo chown root:root /etc/tunnel-fly/agent.env
+sudo chmod 0600 /etc/tunnel-fly/agent.env
+sudo chown root:tunnel-fly /etc/tunnel-fly/agent.yaml
+sudo chmod 0640 /etc/tunnel-fly/agent.yaml
+```
+
+### 3. 创建 systemd 单元
+
+`/etc/systemd/system/tunnel-agent.service`：
+
+```ini
+[Unit]
+Description=TunnelFly Controlled-End Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tunnel-fly
+Group=tunnel-fly
+EnvironmentFile=/etc/tunnel-fly/agent.env
+ExecStart=/usr/local/bin/tunnel-agent -config /etc/tunnel-fly/agent.yaml
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### 4. 启动与运维
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now tunnel-agent
+sudo systemctl status tunnel-agent
+journalctl -u tunnel-agent -f          # 查看连接、断开、自动重连与业务流日志
+sudo systemctl restart tunnel-agent    # 修改 agent.yaml / agent.env 后重启
+sudo systemctl stop tunnel-agent
+```
+
+说明：
+
+- Agent 默认从 `/etc/tunnel-fly/agent.yaml` 读取配置，也可通过 `-config <路径>` 指定；连接、断开与自动重连日志输出到 stderr，由 journald 收集（`agent.yaml` 中的 `logging.file` 为预留字段，CLI 暂未启用文件日志）。
+- 网络中断或服务端重启时 Agent 会按 `reconnect_min`→`reconnect_max` 自动重连；已建立连接断开会立即重置退避，无需手工重启服务。
+- 服务端证书链由客户端内嵌 CA 校验，Agent 不需要额外配置 `ca_file`；若使用私有 CA 签名证书，可在 `server` 下增加 `ca_file: /etc/tunnel-fly/ca.crt`。
+- 只有**访问端 Visitor** 才需要 `CAP_NET_ADMIN` / root 创建 TUN 与分流路由，被控端 Agent 无需任何特权。

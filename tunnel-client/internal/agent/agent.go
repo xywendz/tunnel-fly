@@ -35,10 +35,12 @@ type Agent struct {
 	stopCh chan struct{}
 	wg     sync.WaitGroup
 	mu     sync.Mutex
+	ctrlMu sync.Mutex // serializes length-prefixed control writes across goroutines
 	sess   *yamux.Session
 	ctrl   net.Conn
 
 	clientID atomic.Uint32
+	connected atomic.Bool // true once HELLO_ACK was received; consumed by run() on disconnect
 	errMu    sync.RWMutex
 	lastErr  string
 	regMu    sync.RWMutex
@@ -88,6 +90,13 @@ func New(cfg *Config) (*Agent, error) {
 		routeIDs: make(map[string]uint32),
 		svcIDs:   make(map[string]uint32),
 	}, nil
+}
+
+// writeControl serializes a complete length-prefixed control frame.
+func (a *Agent) writeControl(ctrl net.Conn, msg protocol.Message) error {
+	a.ctrlMu.Lock()
+	defer a.ctrlMu.Unlock()
+	return protocol.WriteMessage(ctrl, msg)
 }
 
 // SetLogger overrides the logger used by the agent.
@@ -177,10 +186,24 @@ func (a *Agent) Stop() {
 	a.mu.Unlock()
 	a.wg.Wait()
 	a.clientID.Store(0)
+	a.connected.Store(false)
+	a.logger.Info("被控端已停止")
+}
+
+// Connected reports whether the agent currently holds a registered tunnel.
+func (a *Agent) Connected() bool { return a.clientID.Load() != 0 && !a.stopped() }
+
+func controlReadDeadline(hb time.Duration) time.Duration {
+	deadline := 3 * hb
+	if deadline < 3*time.Second {
+		deadline = 3 * time.Second
+	}
+	return deadline
 }
 
 func (a *Agent) run() {
 	backoff := a.cfg.Client.ReconnectMin
+	attempts := 0
 	for {
 		select {
 		case <-a.stopCh:
@@ -191,8 +214,17 @@ func (a *Agent) run() {
 		if errors.Is(err, errStopped) {
 			return
 		}
-		if err == nil {
+		// Only consecutive failed *connection attempts* should escalate the
+		// backoff. A drop of an established session resets it so the agent
+		// reconnects immediately on an unstable network.
+		if err == nil || a.connected.Swap(false) {
 			backoff = a.cfg.Client.ReconnectMin
+			attempts = 0
+		} else {
+			attempts++
+			if attempts > 1 {
+				a.logger.Info("被控端等待重连", "attempt", attempts, "delay", backoff, "last_err", err)
+			}
 		}
 		select {
 		case <-a.stopCh:
@@ -254,18 +286,19 @@ func (a *Agent) login() (string, error) {
 	return out.Data.AccessToken, nil
 }
 
-func (a *Agent) connectOnce() error {
+func (a *Agent) connectOnce() (retErr error) {
+	a.logger.Info("被控端正在连接服务端", "server", a.cfg.Server.Address)
 	jwt, err := a.login()
 	if err != nil {
 		a.setLastError(err)
-		a.logger.Warn("agent login failed", "err", err)
+		a.logger.Warn("被控端登录服务端失败", "err", err)
 		return err
 	}
 	url := transport.WSSBase(a.cfg.Server.Address) + "/tunnel/agent"
 	sess, _, err := transport.DialWSS(url, "Bearer "+jwt, a.tlsCfg, true)
 	if err != nil {
 		a.setLastError(err)
-		a.logger.Warn("dial tunnel failed", "err", err)
+		a.logger.Warn("被控端建立隧道连接失败", "err", err)
 		return err
 	}
 	a.mu.Lock()
@@ -282,7 +315,17 @@ func (a *Agent) connectOnce() error {
 		}
 		a.mu.Unlock()
 		_ = sess.Close()
+		cid := a.clientID.Load()
 		a.clientID.Store(0)
+		if !a.stopped() {
+			reason := retErr
+			if reason == nil {
+				reason = errors.New("tunnel closed")
+			}
+			disconnectErr := fmt.Errorf("被控端与服务端断开连接: %w", reason)
+			a.setLastError(disconnectErr)
+			a.logger.Warn("被控端已断开连接", "client_id", cid, "server", a.cfg.Server.Address, "err", reason)
+		}
 	}()
 	if a.stopped() {
 		return errStopped
@@ -314,8 +357,9 @@ func (a *Agent) connectOnce() error {
 	if hello.ClientID != 0 {
 		a.clientID.Store(hello.ClientID)
 	}
+	a.connected.Store(true)
 	a.setLastError(nil)
-	a.logger.Info("agent connected", "client_id", a.clientID.Load(), "server", a.cfg.Server.Address)
+	a.logger.Info("被控端已连接服务端", "client_id", a.clientID.Load(), "server", a.cfg.Server.Address)
 
 	hb := a.cfg.Client.HeartbeatInterval
 	a.initRegistrations(ctrl)
@@ -323,6 +367,7 @@ func (a *Agent) connectOnce() error {
 	controlDone := make(chan struct{})
 	go func() {
 		defer close(controlDone)
+		defer func() { _ = sess.Close() }()
 		a.controlLoop(ctrl, hb)
 	}()
 	go func() {
@@ -351,25 +396,25 @@ func (a *Agent) initRegistrations(ctrl net.Conn) {
 	}
 	a.regMu.Unlock()
 	if len(a.cfg.Services) > 0 {
-		if err := protocol.WriteMessage(ctrl, protocol.Message{Type: "SERVICE_REGISTER", Services: a.cfg.Services}); err != nil {
+		if err := a.writeControl(ctrl, protocol.Message{Type: "SERVICE_REGISTER", Services: a.cfg.Services}); err != nil {
 			a.logger.Warn("send SERVICE_REGISTER failed", "err", err)
 		}
 	}
 	if len(a.cfg.Routes) > 0 {
-		if err := protocol.WriteMessage(ctrl, protocol.Message{Type: "ROUTE_REGISTER", Routes: a.cfg.Routes}); err != nil {
+		if err := a.writeControl(ctrl, protocol.Message{Type: "ROUTE_REGISTER", Routes: a.cfg.Routes}); err != nil {
 			a.logger.Warn("send ROUTE_REGISTER failed", "err", err)
 		}
 	}
 }
 
 func (a *Agent) controlLoop(ctrl net.Conn, hb time.Duration) {
-	deadline := 3 * hb
+	deadline := controlReadDeadline(hb)
 	_ = ctrl.SetReadDeadline(time.Now().Add(deadline))
 	for {
 		msg, err := protocol.ReadMessage(ctrl)
 		if err != nil {
 			if !a.stopped() {
-				a.logger.Debug("agent control loop closed", "err", err)
+				a.logger.Warn("被控端控制通道断开", "err", err)
 			}
 			return
 		}
@@ -377,7 +422,7 @@ func (a *Agent) controlLoop(ctrl net.Conn, hb time.Duration) {
 		switch msg.Type {
 		case "PONG":
 		case "PING":
-			_ = protocol.WriteMessage(ctrl, protocol.Message{Type: "PONG", TimestampMs: msg.TimestampMs})
+			_ = a.writeControl(ctrl, protocol.Message{Type: "PONG", TimestampMs: msg.TimestampMs})
 		case "HELLO_ACK":
 			if msg.ClientID != 0 {
 				a.clientID.Store(msg.ClientID)
@@ -420,7 +465,7 @@ func (a *Agent) keepAlive(ctrl net.Conn, hb time.Duration) {
 		case <-a.stopCh:
 			return
 		case <-ticker.C:
-			if err := protocol.WriteMessage(ctrl, protocol.Message{Type: "PING", TimestampMs: time.Now().UnixMilli()}); err != nil {
+			if err := a.writeControl(ctrl, protocol.Message{Type: "PING", TimestampMs: time.Now().UnixMilli()}); err != nil {
 				return
 			}
 		}
@@ -429,14 +474,16 @@ func (a *Agent) keepAlive(ctrl net.Conn, hb time.Duration) {
 
 func (a *Agent) handleStream(stream net.Conn) {
 	defer stream.Close()
-	_ = stream.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = stream.SetReadDeadline(time.Now().Add(15 * time.Second))
 	h, err := protocol.ReadHeader(stream)
 	if err != nil {
+		a.logger.Debug("被控端读取业务流头部失败", "err", err)
 		return
 	}
 	_ = stream.SetReadDeadline(time.Time{})
 	if cid := a.clientID.Load(); cid != 0 && h.ClientID != cid {
 		_ = protocol.WriteAck(stream, protocol.ErrTargetNotAllowed)
+		a.logger.Warn("被控端拒绝业务流（ClientID 不匹配）", "request_id", h.RequestID, "dst", h.DestAddr(), "port", h.DstPort)
 		return
 	}
 	var target string
@@ -448,19 +495,23 @@ func (a *Agent) handleStream(stream net.Conn) {
 	}
 	if err != nil {
 		_ = protocol.WriteAck(stream, errCode(err))
-		a.logger.Warn("reject stream", "request_id", h.RequestID, "dst", h.DestAddr(), "port", h.DstPort, "err", err)
+		a.logger.Warn("被控端拒绝业务流", "request_id", h.RequestID, "dst", h.DestAddr(), "port", h.DstPort, "err", err)
 		return
 	}
 	local, err := net.DialTimeout("tcp", target, 5*time.Second)
 	if err != nil {
 		_ = protocol.WriteAck(stream, protocol.ErrDialFailed)
+		a.logger.Warn("被控端连接内网目标失败", "request_id", h.RequestID, "target", target, "err", err)
 		return
 	}
 	defer local.Close()
 	if err := protocol.WriteAck(stream, 0); err != nil {
+		a.logger.Warn("被控端业务流确认失败", "request_id", h.RequestID, "target", target, "err", err)
 		return
 	}
+	a.logger.Debug("被控端业务流已建立", "request_id", h.RequestID, "target", target)
 	in, out := forward.Relay(stream, local, idle)
+	a.logger.Debug("被控端业务流已关闭", "request_id", h.RequestID, "dst", h.DestAddr(), "port", h.DstPort, "bytes_in", in, "bytes_out", out)
 	a.reportStream(h, in, out)
 }
 
@@ -549,7 +600,7 @@ func (a *Agent) reportStream(h *protocol.StreamHeader, in, out int64) {
 	if ctrl == nil {
 		return
 	}
-	_ = protocol.WriteMessage(ctrl, protocol.Message{
+	_ = a.writeControl(ctrl, protocol.Message{
 		Type:      "STREAM_REPORT",
 		RequestID: h.RequestID,
 		BytesIn:   in,

@@ -67,7 +67,7 @@ func (c *Config) normalize() error {
 		c.Client.ReconnectMin = time.Second
 	}
 	if c.Client.ReconnectMax <= 0 {
-		c.Client.ReconnectMax = 120 * time.Second
+		c.Client.ReconnectMax = 30 * time.Second
 	}
 	if c.Client.ReconnectMax < c.Client.ReconnectMin {
 		c.Client.ReconnectMax = c.Client.ReconnectMin

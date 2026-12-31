@@ -92,6 +92,7 @@ type ServiceResult struct {
 	Message string           `json:"message"`
 	Status  *ipc.Status      `json:"status,omitempty"`
 	Routes  []protocol.Route `json:"routes,omitempty"`
+	Logs    []string         `json:"logs,omitempty"`
 }
 
 func defaultSystemConfig() SystemConfig {

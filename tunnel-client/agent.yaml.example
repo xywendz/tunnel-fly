@@ -9,7 +9,7 @@ client:
   name: "kylin-workstation-01"
   heartbeat_interval: 15s
   reconnect_min: 1s
-  reconnect_max: 120s
+  reconnect_max: 30s
 
 # 一个客户端只运行一个被控端 Agent；可访问网段上报到服务端，
 # 由服务端再按 token 下发到访问端。

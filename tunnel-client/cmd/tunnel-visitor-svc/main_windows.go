@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -164,18 +165,25 @@ type controller struct {
 	engine   *visitor.Engine
 	cfg      *visitor.Config
 	raw      *ipc.Config
+	logs     *ipc.LogSink
 	stopCh   chan struct{}
 	stopOnce sync.Once
 }
 
 func newController(path string) *controller {
-	return &controller{path: path, stopCh: make(chan struct{})}
+	sink := ipc.NewLogSink(400)
+	// Windows services have no console; mirror all slog output into the IPC
+	// ring buffer so connect/disconnect logs are visible in the GUI.
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, sink), nil)))
+	slog.Info("特权服务已启动", "pipe", ipc.PipeName)
+	return &controller{path: path, logs: sink, stopCh: make(chan struct{})}
 }
 
 func (c *controller) stopIPC() { c.stopOnce.Do(func() { close(c.stopCh) }) }
 
 func (c *controller) shutdown() {
 	c.stopIPC()
+	slog.Info("特权服务正在停止")
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.engine != nil {
@@ -201,15 +209,18 @@ func (c *controller) startConfig(cfg *visitor.Config, raw *ipc.Config) ipc.Respo
 	}
 	e, err := visitor.New(cfg)
 	if err != nil {
+		slog.Warn("访问端初始化失败", "err", err)
 		return ipc.Response{OK: false, Message: fmt.Sprintf("init visitor failed: %v", err)}
 	}
 	if err := e.Start(); err != nil {
 		_ = e.Stop()
+		slog.Warn("访问端启动失败", "err", err)
 		return ipc.Response{OK: false, Message: fmt.Sprintf("start visitor failed: %v", err)}
 	}
 	c.engine = e
 	c.cfg = cfg
 	c.raw = raw
+	slog.Info("访问端代理已启动", "mode", cfg.Mode, "server", cfg.Server.Address)
 	return ipc.Response{OK: true, Message: "host proxy started", Status: c.statusLocked()}
 }
 
@@ -220,6 +231,10 @@ func (c *controller) statusLocked() *ipc.Status {
 		st.Server = c.cfg.Server.Address
 	}
 	if c.engine != nil {
+		if c.raw != nil {
+			st.TargetID = c.raw.TargetID
+		}
+		st.Connected = c.engine.Connected()
 		st.RouteCount = len(c.engine.Routes())
 		st.LocalAddrs = c.engine.LocalAddrs()
 		if c.engine.Stack() != nil {
@@ -227,6 +242,13 @@ func (c *controller) statusLocked() *ipc.Status {
 		}
 	}
 	return st
+}
+
+func (c *controller) response(req ipc.Request, resp ipc.Response) ipc.Response {
+	lines, seq := c.logs.Since(req.Since)
+	resp.Logs = lines
+	resp.LogSeq = seq
+	return resp
 }
 
 func (c *controller) routesLocked() []protocol.Route {
@@ -241,38 +263,41 @@ func (c *controller) handle(req ipc.Request) ipc.Response {
 	case "status":
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return ipc.Response{OK: true, Status: c.statusLocked(), Routes: c.routesLocked()}
+		return c.response(req, ipc.Response{OK: true, Status: c.statusLocked(), Routes: c.routesLocked()})
 	case "routes":
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return ipc.Response{OK: true, Routes: c.routesLocked()}
+		return c.response(req, ipc.Response{OK: true, Routes: c.routesLocked()})
+	case "logs":
+		return c.response(req, ipc.Response{OK: true})
 	case "start":
 		if req.Config == nil {
-			return ipc.Response{OK: false, Message: "config is required"}
+			return c.response(req, ipc.Response{OK: false, Message: "config is required"})
 		}
 		cfg, err := req.Config.ToVisitorConfig()
 		if err != nil {
-			return ipc.Response{OK: false, Message: err.Error()}
+			return c.response(req, ipc.Response{OK: false, Message: err.Error()})
 		}
 		if err := writeRestrictedConfig(c.path, cfg); err != nil {
-			return ipc.Response{OK: false, Message: fmt.Sprintf("save config failed: %v", err)}
+			return c.response(req, ipc.Response{OK: false, Message: fmt.Sprintf("save config failed: %v", err)})
 		}
-		return c.startConfig(cfg, req.Config)
+		return c.response(req, c.startConfig(cfg, req.Config))
 	case "stop":
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.engine != nil {
 			_ = c.engine.Stop()
 			c.engine = nil
+			slog.Info("访问端代理已停止")
 		}
-		return ipc.Response{OK: true, Message: "stopped", Status: c.statusLocked()}
+		return c.response(req, ipc.Response{OK: true, Message: "stopped", Status: c.statusLocked()})
 	case "cleanup_routes":
 		if err := visitor.CleanupRoutesFromFile(); err != nil {
-			return ipc.Response{OK: false, Message: err.Error()}
+			return c.response(req, ipc.Response{OK: false, Message: err.Error()})
 		}
-		return ipc.Response{OK: true, Message: "routes cleaned up"}
+		return c.response(req, ipc.Response{OK: true, Message: "routes cleaned up"})
 	default:
-		return ipc.Response{OK: false, Message: "unknown action: " + req.Action}
+		return c.response(req, ipc.Response{OK: false, Message: "unknown action: " + req.Action})
 	}
 }
 

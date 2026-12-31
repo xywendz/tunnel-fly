@@ -44,6 +44,20 @@ type AgentSession struct {
 	ActiveStreams   atomic.Int64
 }
 
+// controlConn serializes length-prefixed JSON control writes from the
+// heartbeat goroutine and the main control loop (WriteMessage performs two
+// separate Write calls, so a net.Conn-level mutex is not enough).
+type controlConn struct {
+	net.Conn
+	mu sync.Mutex
+}
+
+func (c *controlConn) writeMessage(msg protocol.Message) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return protocol.WriteMessage(c.Conn, msg)
+}
+
 type VisitorSession struct {
 	ID            string
 	UserID        int64
@@ -54,8 +68,30 @@ type VisitorSession struct {
 	AccessMode    string
 	StartedAt     time.Time
 	Session       *yamux.Session
+	ctrlMu        sync.Mutex // protects control and serializes control writes
 	control       net.Conn
 	ActiveStreams atomic.Int64
+}
+
+func (v *VisitorSession) setControl(ctrl net.Conn) {
+	v.ctrlMu.Lock()
+	v.control = ctrl
+	v.ctrlMu.Unlock()
+}
+
+func (v *VisitorSession) controlConn() net.Conn {
+	v.ctrlMu.Lock()
+	defer v.ctrlMu.Unlock()
+	return v.control
+}
+
+func (v *VisitorSession) sendControl(msg protocol.Message) error {
+	v.ctrlMu.Lock()
+	defer v.ctrlMu.Unlock()
+	if v.control == nil {
+		return fmt.Errorf("visitor control stream closed")
+	}
+	return protocol.WriteMessage(v.control, msg)
 }
 
 type Server struct {
@@ -483,41 +519,78 @@ func (s *Server) handleAgentWSS(w http.ResponseWriter, r *http.Request) {
 	s.agents[c.ClientID] = as
 	s.mu.Unlock()
 	_ = s.st.SetClientStatus(int64(c.ClientID), true)
+	s.logger.Info("agent connected", "client_id", c.ClientID, "session", as.SessionID, "remote_ip", as.RemoteIP)
 	defer s.removeAgent(as)
 
 	ctrl, err := yamuxSess.AcceptStream()
 	if err != nil {
 		return
 	}
-	defer ctrl.Close()
-	_ = protocol.WriteMessage(ctrl, protocol.Message{
+	cc := &controlConn{Conn: ctrl}
+	defer cc.Close()
+	hb := s.cfg.HeartbeatInterval
+	_ = cc.writeMessage(protocol.Message{
 		Type: "HELLO_ACK", ClientID: c.ClientID, ServerVersion: "0.2.0",
-		HeartbeatIntervalMs: s.cfg.HeartbeatInterval.Milliseconds(), PublicHost: s.cfg.PublicHost,
+		HeartbeatIntervalMs: hb.Milliseconds(), PublicHost: s.cfg.PublicHost,
 	})
+	// Detect a dead/half-open agent link at the application layer (independent
+	// of yamux's longer keepalive timeout) so visitor sessions are torn down
+	// promptly instead of showing a phantom "connected" target.
+	deadline := 3 * hb
+	_ = ctrl.SetReadDeadline(time.Now().Add(deadline))
+	go func() {
+		ticker := time.NewTicker(hb)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-yamuxSess.CloseChan():
+				return
+			case <-ticker.C:
+				if err := cc.writeMessage(protocol.Message{Type: "PING", TimestampMs: time.Now().UnixMilli()}); err != nil {
+					_ = yamuxSess.Close()
+					return
+				}
+			}
+		}
+	}()
 	for {
 		msg, err := protocol.ReadMessage(ctrl)
 		if err != nil {
 			return
 		}
+		_ = ctrl.SetReadDeadline(time.Now().Add(deadline))
 		switch msg.Type {
 		case "PING":
-			_ = protocol.WriteMessage(ctrl, protocol.Message{Type: "PONG", TimestampMs: msg.TimestampMs})
+			_ = cc.writeMessage(protocol.Message{Type: "PONG", TimestampMs: msg.TimestampMs})
+		case "PONG":
 		case "SERVICE_REGISTER", "SERVICE_UPDATE":
-			s.handleServiceRegister(as, ctrl, msg)
+			s.handleServiceRegister(as, cc, msg)
 		case "ROUTE_REGISTER":
-			s.handleRouteRegister(as, ctrl, msg)
+			s.handleRouteRegister(as, cc, msg)
 		case "STREAM_REPORT":
 			s.logger.Debug("stream report", "request_id", msg.RequestID, "in", msg.BytesIn, "out", msg.BytesOut)
 		default:
-			_ = protocol.WriteMessage(ctrl, protocol.Message{Type: "ERROR", Code: protocol.ErrInternal, Message: "unknown control message: " + msg.Type})
+			_ = cc.writeMessage(protocol.Message{Type: "ERROR", Code: protocol.ErrInternal, Message: "unknown control message: " + msg.Type})
 		}
 	}
 }
 
 func (s *Server) removeAgent(as *AgentSession) {
 	s.mu.Lock()
-	if cur, ok := s.agents[as.ClientID]; ok && cur == as {
-		delete(s.agents, as.ClientID)
+	// A newer session may already have replaced this one during a fast
+	// reconnect. In that case this is a stale teardown and must not mark the
+	// client offline or kill its visitor sessions.
+	if cur, ok := s.agents[as.ClientID]; !ok || cur != as {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.agents, as.ClientID)
+	var visitors []*VisitorSession
+	for id, v := range s.visitors {
+		if v.ClientID == as.ClientID {
+			visitors = append(visitors, v)
+			delete(s.visitors, id)
+		}
 	}
 	s.mu.Unlock()
 	for port, ln := range as.PublicListeners {
@@ -526,19 +599,16 @@ func (s *Server) removeAgent(as *AgentSession) {
 	}
 	_ = as.Session.Close()
 	_ = s.st.SetClientStatus(int64(as.ClientID), false)
-	// Close visitor sessions bound to this client.
-	s.mu.Lock()
-	for id, v := range s.visitors {
-		if v.ClientID == as.ClientID {
-			_ = v.Session.Close()
-			delete(s.visitors, id)
-		}
+	s.logger.Info("agent disconnected", "client_id", as.ClientID, "session", as.SessionID)
+	// Close visitor sessions bound to this client; their WSS handlers log
+	// the disconnect when the sessions unwind.
+	for _, v := range visitors {
+		_ = v.Session.Close()
 	}
-	s.mu.Unlock()
 }
 
 // RebindListeners re-acquires public port listeners after a SERVICE_REGISTER update.
-func (s *Server) handleServiceRegister(as *AgentSession, ctrl net.Conn, msg protocol.Message) {
+func (s *Server) handleServiceRegister(as *AgentSession, ctrl *controlConn, msg protocol.Message) {
 	var rows []store.Service
 	results := make([]protocol.Result, 0, len(msg.Services))
 	for _, sv := range msg.Services {
@@ -560,7 +630,7 @@ func (s *Server) handleServiceRegister(as *AgentSession, ctrl net.Conn, msg prot
 	}
 	saved, err := s.st.ReplaceServices(int64(as.ClientID), rows)
 	if err != nil {
-		_ = protocol.WriteMessage(ctrl, protocol.Message{Type: "ERROR", Code: protocol.ErrInternal, Message: err.Error()})
+		_ = ctrl.writeMessage(protocol.Message{Type: "ERROR", Code: protocol.ErrInternal, Message: err.Error()})
 		return
 	}
 	// Release this agent's old listeners before re-binding.
@@ -584,10 +654,10 @@ func (s *Server) handleServiceRegister(as *AgentSession, ctrl net.Conn, msg prot
 		results = append(results, protocol.Result{Name: saved[i].Name, ServiceID: saved[i].ID, PublicPort: port})
 		go s.servePublicPort(as, ln, &saved[i])
 	}
-	_ = protocol.WriteMessage(ctrl, protocol.Message{Type: "SERVICE_REGISTER_ACK", Results: results})
+	_ = ctrl.writeMessage(protocol.Message{Type: "SERVICE_REGISTER_ACK", Results: results})
 }
 
-func (s *Server) handleRouteRegister(as *AgentSession, ctrl net.Conn, msg protocol.Message) {
+func (s *Server) handleRouteRegister(as *AgentSession, ctrl *controlConn, msg protocol.Message) {
 	var rows []store.Route
 	results := make([]protocol.Result, 0, len(msg.Routes))
 	for _, r := range msg.Routes {
@@ -613,12 +683,12 @@ func (s *Server) handleRouteRegister(as *AgentSession, ctrl net.Conn, msg protoc
 		})
 	}
 	if len(rows) > 32 {
-		_ = protocol.WriteMessage(ctrl, protocol.Message{Type: "ERROR", Code: protocol.ErrRouteNotAllowed, Message: "too many routes (max 32)"})
+		_ = ctrl.writeMessage(protocol.Message{Type: "ERROR", Code: protocol.ErrRouteNotAllowed, Message: "too many routes (max 32)"})
 		return
 	}
 	saved, err := s.st.ReplaceRoutes(int64(as.ClientID), rows)
 	if err != nil {
-		_ = protocol.WriteMessage(ctrl, protocol.Message{Type: "ERROR", Code: protocol.ErrInternal, Message: err.Error()})
+		_ = ctrl.writeMessage(protocol.Message{Type: "ERROR", Code: protocol.ErrInternal, Message: err.Error()})
 		return
 	}
 	as.Routes = make(map[uint32]*store.Route, len(saved))
@@ -630,7 +700,7 @@ func (s *Server) handleRouteRegister(as *AgentSession, ctrl net.Conn, msg protoc
 	s.routeVersion++
 	version := s.routeVersion
 	s.mu.Unlock()
-	_ = protocol.WriteMessage(ctrl, protocol.Message{Type: "ROUTE_REGISTER_ACK", Results: results, Version: version})
+	_ = ctrl.writeMessage(protocol.Message{Type: "ROUTE_REGISTER_ACK", Results: results, Version: version})
 	s.pushRoutesToVisitors(as.ClientID)
 }
 
@@ -645,9 +715,8 @@ func (s *Server) pushRoutesToVisitors(clientID uint32) {
 	version := s.routeVersion
 	s.mu.RUnlock()
 	for _, v := range targets {
-		// Control stream is stored on VisitorSession below via controlStream field.
-		if v.control != nil {
-			_ = protocol.WriteMessage(v.control, protocol.Message{
+		if v.controlConn() != nil {
+			_ = v.sendControl(protocol.Message{
 				Type: "ROUTE_PUSH", Version: version, Routes: s.effectiveRoutes(v),
 			})
 		}
@@ -743,26 +812,51 @@ func (s *Server) handlePublicConn(as *AgentSession, svc *store.Service, conn net
 	}
 	as.ActiveStreams.Add(1)
 	defer as.ActiveStreams.Add(-1)
-	s.relayToAgent(as, &h, conn, as.UserID, "public_port", decision)
+	_ = s.relayToAgent(as, &h, conn, as.UserID, "public_port", decision, nil)
 }
 
-// relayToAgent opens a yamux stream on the target Agent, sends StreamHeader, checks ACK and relays.
+func (s *Server) isCurrentAgent(as *AgentSession) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cur, ok := s.agents[as.ClientID]
+	return ok && cur == as
+}
+
+// relayToAgent opens a yamux stream on the target Agent, sends StreamHeader,
+// checks ACK and relays. It returns the setup/ACK error code (0 on success) so
+// callers can report the failure to the visitor instead of acknowledging a
+// stream whose agent side is already dead.
 func (s *Server) relayToAgent(as *AgentSession, h *protocol.StreamHeader, clientConn net.Conn,
-	userID int64, accessMode string, decision acl.Decision) {
+	userID int64, accessMode string, decision acl.Decision, onReady func()) uint32 {
 	stream, err := as.Session.OpenStream()
 	if err != nil {
 		s.logger.Warn("open agent stream failed", "client", as.ClientID, "err", err)
-		return
+		// The agent's yamux session is dead; retire it immediately so the
+		// client status and bound visitor sessions do not stay stale.
+		if s.isCurrentAgent(as) {
+			s.removeAgent(as)
+		}
+		return protocol.ErrClientOffline
 	}
 	defer stream.Close()
 	if err := h.WriteHeader(stream); err != nil {
-		return
+		s.logger.Warn("write agent stream header failed", "client", as.ClientID, "err", err)
+		return protocol.ErrClientOffline
 	}
+	// Bound the wait for the agent's ACK: a half-open agent link would
+	// otherwise leave this handler (and the visitor stream) hanging until the
+	// control heartbeat eventually times out.
+	_ = stream.SetReadDeadline(time.Now().Add(20 * time.Second))
 	code, err := protocol.ReadAck(stream)
-	if err != nil || code != 0 {
-		if code == 0 && err != nil {
-			s.logger.Warn("agent stream ack failed", "err", err)
+	_ = stream.SetReadDeadline(time.Time{})
+	if err != nil {
+		s.logger.Warn("agent stream ack failed", "client", as.ClientID, "err", err)
+		if s.isCurrentAgent(as) {
+			s.removeAgent(as)
 		}
+		return protocol.ErrClientOffline
+	}
+	if code != 0 {
 		s.audit(store.AuditEntry{
 			UserID: nullInt64(userID), ClientID: nullInt64(int64(as.ClientID)),
 			ServiceID: nullInt64(int64(h.ServiceID)), AccessMode: nullString(accessMode),
@@ -771,7 +865,12 @@ func (s *Server) relayToAgent(as *AgentSession, h *protocol.StreamHeader, client
 			DstPort: nullInt64(int64(h.DstPort)), Result: "deny",
 			Reason: nullString(fmt.Sprintf("agent rejected: %s", protocol.ErrorMessage(code))),
 		})
-		return
+		return code
+	}
+	// Notify the caller (visitor) only after the agent has accepted the stream,
+	// and before starting the bidirectional relay which waits for visitor data.
+	if onReady != nil {
+		onReady()
 	}
 	in, out := forward.Relay(clientConn, stream, forward.IdleTimeout("raw_tcp", h.DstPort))
 	s.audit(store.AuditEntry{
@@ -782,6 +881,7 @@ func (s *Server) relayToAgent(as *AgentSession, h *protocol.StreamHeader, client
 		DstPort: nullInt64(int64(h.DstPort)), Result: "allow",
 		BytesIn: in, BytesOut: out,
 	})
+	return 0
 }
 
 // ---- Visitor WSS gateway (Q1=A + R13 host proxy) ----
@@ -823,34 +923,51 @@ func (s *Server) handleVisitorWSS(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.visitors[vs.ID] = vs
 	s.mu.Unlock()
+	s.logger.Info("visitor connected", "session", vs.ID, "client_id", vs.ClientID,
+		"user_id", vs.UserID, "remote_ip", vs.RemoteIP)
 	defer func() {
 		s.mu.Lock()
 		delete(s.visitors, vs.ID)
 		s.mu.Unlock()
 		_ = yamuxSess.Close()
+		s.logger.Info("visitor disconnected", "session", vs.ID, "client_id", vs.ClientID)
 	}()
 
 	ctrl, err := yamuxSess.AcceptStream()
 	if err != nil {
 		return
 	}
-	vs.control = ctrl
-	defer ctrl.Close()
+	vs.setControl(ctrl)
+	defer func() {
+		vs.setControl(nil)
+		_ = ctrl.Close()
+	}()
 	hello, err := protocol.ReadMessage(ctrl)
 	if err != nil || hello.Type != "VISITOR_HELLO" {
 		return
 	}
 	if hello.TokenHash != "" && hello.TokenHash != vs.TokenHash {
-		_ = protocol.WriteMessage(ctrl, protocol.Message{Type: "ERROR", Code: protocol.ErrTokenInvalid, Message: "token mismatch"})
+		_ = vs.sendControl(protocol.Message{Type: "ERROR", Code: protocol.ErrTokenInvalid, Message: "token mismatch"})
 		return
 	}
 	s.mu.RLock()
 	version := s.routeVersion
 	s.mu.RUnlock()
-	_ = protocol.WriteMessage(ctrl, protocol.Message{
+	hb := s.cfg.HeartbeatInterval
+	if err := vs.sendControl(protocol.Message{
 		Type: "VISITOR_HELLO_ACK", ClientID: c.ClientID, RouteVersion: version,
-		Routes: s.effectiveRoutes(vs), HeartbeatIntervalMs: s.cfg.HeartbeatInterval.Milliseconds(),
-	})
+		Routes: s.effectiveRoutes(vs), HeartbeatIntervalMs: hb.Milliseconds(),
+	}); err != nil {
+		return
+	}
+	// The visitor's control stream carries length-prefixed JSON PING/PONG and
+	// ROUTE_PUSH messages. It must be serviced on its own loop; otherwise the
+	// visitor never gets a PONG, its control read deadline expires, and the
+	// tunnel drops (typically within 30-45s on an unstable link).
+	go func() {
+		s.visitorControlLoop(vs, ctrl, hb)
+		_ = yamuxSess.Close()
+	}()
 
 	for {
 		stream, err := yamuxSess.AcceptStream()
@@ -858,6 +975,36 @@ func (s *Server) handleVisitorWSS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		go s.handleVisitorStream(vs, stream)
+	}
+}
+
+func controlReadDeadline(hb time.Duration) time.Duration {
+	deadline := 3 * hb
+	if deadline < 3*time.Second {
+		deadline = 3 * time.Second
+	}
+	return deadline
+}
+
+func (s *Server) visitorControlLoop(vs *VisitorSession, ctrl net.Conn, hb time.Duration) {
+	deadline := controlReadDeadline(hb)
+	_ = ctrl.SetReadDeadline(time.Now().Add(deadline))
+	for {
+		msg, err := protocol.ReadMessage(ctrl)
+		if err != nil {
+			s.logger.Debug("visitor control loop closed", "session", vs.ID, "err", err)
+			return
+		}
+		_ = ctrl.SetReadDeadline(time.Now().Add(deadline))
+		switch msg.Type {
+		case "PING":
+			if err := vs.sendControl(protocol.Message{Type: "PONG", TimestampMs: msg.TimestampMs}); err != nil {
+				return
+			}
+		case "PONG":
+		case "ERROR":
+			s.logger.Warn("visitor control error", "code", msg.Code, "message", msg.Message)
+		}
 	}
 }
 
@@ -900,13 +1047,17 @@ func (s *Server) handleVisitorStream(vs *VisitorSession, stream net.Conn) {
 		_ = protocol.WriteAck(stream, protocol.ErrClientOffline)
 		return
 	}
-	_ = protocol.WriteAck(stream, 0)
 	vs.ActiveStreams.Add(1)
 	defer vs.ActiveStreams.Add(-1)
 	// Replace SrcIP/SrcPort with the visitor's real public IP:port for ACL & audit.
 	forwardH := *h
 	forwardH.SetSource(visitorSrc)
-	s.relayToAgent(as, &forwardH, stream, vs.UserID, "host_proxy", decision)
+	code := s.relayToAgent(as, &forwardH, stream, vs.UserID, "host_proxy", decision, func() {
+		_ = protocol.WriteAck(stream, 0)
+	})
+	if code != 0 {
+		_ = protocol.WriteAck(stream, code)
+	}
 }
 
 func protocolForService(name string) protocol.Protocol {

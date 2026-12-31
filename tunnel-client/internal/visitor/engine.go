@@ -40,8 +40,9 @@ type Engine struct {
 	sess   *yamux.Session
 	ctrl   net.Conn
 
-	clientID atomic.Uint32
-	active   atomic.Int64
+	clientID  atomic.Uint32
+	connected atomic.Bool // true once VISITOR_HELLO_ACK was received; consumed by run() on disconnect
+	active    atomic.Int64
 	routesMu sync.RWMutex
 	routes   []protocol.Route
 	addrsMu  sync.Mutex
@@ -114,6 +115,13 @@ func NewWithOptions(cfg *Config, dev tun.Device, rm RouteManager) (*Engine, erro
 		e.routeMgr = NoopRouteManager{}
 	}
 	return e, nil
+}
+
+// SetLogger overrides the logger used by the engine.
+func (e *Engine) SetLogger(l *slog.Logger) {
+	if l != nil {
+		e.logger = l
+	}
 }
 
 // Routes returns the effective routes pushed by the server.
@@ -225,7 +233,43 @@ func (e *Engine) Stop() error {
 	}
 	_ = e.routeMgr.Clear()
 	e.wg.Wait()
+	e.connected.Store(false)
+	e.logger.Info("访问端代理已停止")
 	return nil
+}
+
+// Connected reports whether the visitor currently holds an active tunnel.
+func (e *Engine) Connected() bool {
+	e.mu.Lock()
+	sess := e.sess
+	e.mu.Unlock()
+	return sess != nil && !sess.IsClosed() && e.clientID.Load() != 0 && !e.stopped()
+}
+
+func controlReadDeadline(hb time.Duration) time.Duration {
+	deadline := 3 * hb
+	if deadline < 3*time.Second {
+		deadline = 3 * time.Second
+	}
+	return deadline
+}
+
+// triggerReconnect tears down the current WSS/yamux session when the data
+// plane fails (e.g. stale agent session or missing stream ACK). Without this,
+// the control channel can still look healthy while every business stream dies,
+// leaving the GUI reporting "connected" until the user manually disconnects.
+func (e *Engine) triggerReconnect(reason string) {
+	e.mu.Lock()
+	sess, ctrl := e.sess, e.ctrl
+	e.mu.Unlock()
+	if sess != nil && !sess.IsClosed() {
+		e.logger.Warn("访问端检测到隧道数据通道不可用，立即重连", "reason", reason)
+		_ = sess.Close()
+		return
+	}
+	if ctrl != nil {
+		_ = ctrl.Close()
+	}
 }
 
 func (e *Engine) serveLocalListener(ln net.Listener, target string) {
@@ -258,6 +302,8 @@ func (e *Engine) serveLocalListener(ln net.Listener, target string) {
 
 func (e *Engine) run() {
 	backoff := time.Second
+	const maxBackoff = 15 * time.Second
+	attempts := 0
 	for {
 		if e.stopped() {
 			return
@@ -266,8 +312,17 @@ func (e *Engine) run() {
 		if errors.Is(err, errStopped) {
 			return
 		}
-		if err == nil {
+		// Back off only on consecutive connection failures. An established
+		// session that dropped resets the delay so the visitor reconnects
+		// promptly even after repeated network interruptions.
+		if err == nil || e.connected.Swap(false) {
 			backoff = time.Second
+			attempts = 0
+		} else {
+			attempts++
+			if attempts > 1 {
+				e.logger.Info("访问端等待重连", "attempt", attempts, "delay", backoff, "last_err", err)
+			}
 		}
 		select {
 		case <-e.stopCh:
@@ -275,8 +330,8 @@ func (e *Engine) run() {
 		case <-time.After(backoff):
 		}
 		backoff *= 2
-		if backoff > 60*time.Second {
-			backoff = 60 * time.Second
+		if backoff > maxBackoff {
+			backoff = maxBackoff
 		}
 	}
 }
@@ -313,16 +368,17 @@ func (e *Engine) login() (string, error) {
 	return out.Data.AccessToken, nil
 }
 
-func (e *Engine) connectOnce() error {
+func (e *Engine) connectOnce() (retErr error) {
+	e.logger.Info("访问端正在连接服务端", "server", e.cfg.Server.Address)
 	jwt, err := e.login()
 	if err != nil {
-		e.logger.Warn("visitor login failed", "err", err)
+		e.logger.Warn("访问端登录服务端失败", "err", err)
 		return err
 	}
 	url := transport.WSSBase(e.cfg.Server.Address) + "/tunnel/visitor"
 	sess, _, err := transport.DialWSS(url, "Bearer "+jwt, e.tlsCfg, true)
 	if err != nil {
-		e.logger.Warn("dial visitor tunnel failed", "err", err)
+		e.logger.Warn("访问端建立隧道连接失败", "err", err)
 		return err
 	}
 	e.mu.Lock()
@@ -339,7 +395,15 @@ func (e *Engine) connectOnce() error {
 		}
 		e.mu.Unlock()
 		_ = sess.Close()
+		cid := e.clientID.Load()
 		e.clientID.Store(0)
+		if !e.stopped() {
+			reason := retErr
+			if reason == nil {
+				reason = errors.New("control session closed")
+			}
+			e.logger.Warn("访问端已断开连接", "client_id", cid, "server", e.cfg.Server.Address, "err", reason)
+		}
 	}()
 	if e.stopped() {
 		return errStopped
@@ -371,11 +435,12 @@ func (e *Engine) connectOnce() error {
 		return fmt.Errorf("unexpected handshake message: %s", hello.Type)
 	}
 	e.clientID.Store(hello.ClientID)
+	e.connected.Store(true)
 	e.setRoutes(hello.Routes)
 	if err := e.routeMgr.Apply(hello.Routes); err != nil {
 		e.logger.Warn("install split routes failed", "err", err)
 	}
-	e.logger.Info("visitor connected", "client_id", hello.ClientID, "routes", len(hello.Routes))
+	e.logger.Info("访问端已连接被控端", "client_id", hello.ClientID, "server", e.cfg.Server.Address, "routes", len(hello.Routes))
 
 	hb := e.cfg.HeartbeatInterval
 	if hello.HeartbeatIntervalMs > 0 {
@@ -384,6 +449,7 @@ func (e *Engine) connectOnce() error {
 	controlDone := make(chan struct{})
 	go func() {
 		defer close(controlDone)
+		defer func() { _ = sess.Close() }()
 		e.controlLoop(ctrl, hb)
 	}()
 	go func() {
@@ -401,11 +467,14 @@ func (e *Engine) setRoutes(routes []protocol.Route) {
 }
 
 func (e *Engine) controlLoop(ctrl net.Conn, hb time.Duration) {
-	deadline := 3 * hb
+	deadline := controlReadDeadline(hb)
 	_ = ctrl.SetReadDeadline(time.Now().Add(deadline))
 	for {
 		msg, err := protocol.ReadMessage(ctrl)
 		if err != nil {
+			if !e.stopped() {
+				e.logger.Warn("访问端控制通道断开", "err", err)
+			}
 			return
 		}
 		_ = ctrl.SetReadDeadline(time.Now().Add(deadline))
@@ -482,22 +551,27 @@ func (e *Engine) matchRoute(dst netip.AddrPort) (uint32, string, string, bool) {
 // dialTunnel opens a yamux business stream with the 64-byte StreamHeader and
 // returns it after the server acknowledges the header.
 func (e *Engine) dialTunnel(src, dst netip.AddrPort, _ uint32) (net.Conn, error) {
+	fail := func(err error) (net.Conn, error) {
+		e.logger.Warn("访问端业务流建立失败", "dst", dst, "err", err)
+		return nil, err
+	}
 	if !e.allowNewStream() {
-		return nil, errors.New("visitor stream quota or rate limit exceeded")
+		return fail(errors.New("visitor stream quota or rate limit exceeded"))
 	}
 	routeID, _, _, ok := e.matchRoute(dst)
 	if !ok {
-		return nil, fmt.Errorf("destination %s not in effective routes", dst)
+		return fail(fmt.Errorf("destination %s not in effective routes", dst))
 	}
 	e.mu.Lock()
 	sess := e.sess
 	e.mu.Unlock()
 	if sess == nil || sess.IsClosed() {
-		return nil, errors.New("visitor tunnel is disconnected (fail-closed)")
+		return fail(errors.New("visitor tunnel is disconnected (fail-closed)"))
 	}
 	stream, err := sess.OpenStream()
 	if err != nil {
-		return nil, err
+		e.triggerReconnect("打开业务流失败: " + err.Error())
+		return fail(err)
 	}
 	h := protocol.StreamHeader{
 		RequestID: protocol.NewRequestID(),
@@ -508,21 +582,29 @@ func (e *Engine) dialTunnel(src, dst netip.AddrPort, _ uint32) (net.Conn, error)
 	}
 	h.SetSource(src)
 	h.SetDest(dst)
-	_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
+	// The server now waits for the agent's ACK before acknowledging the
+	// visitor stream, so allow for the agent's header + target dial timeout.
+	_ = stream.SetDeadline(time.Now().Add(25 * time.Second))
 	if err := h.WriteHeader(stream); err != nil {
 		_ = stream.Close()
-		return nil, err
+		e.triggerReconnect("发送业务流头部失败: " + err.Error())
+		return fail(err)
 	}
 	code, err := protocol.ReadAck(stream)
 	if err != nil {
 		_ = stream.Close()
-		return nil, err
+		e.triggerReconnect("业务流握手超时或中断: " + err.Error())
+		return fail(err)
 	}
 	_ = stream.SetDeadline(time.Time{})
 	if code != 0 {
 		_ = stream.Close()
-		return nil, fmt.Errorf("tunnel rejected stream: %s (%d)", protocol.ErrorMessage(code), code)
+		if code == protocol.ErrClientOffline || code == protocol.ErrInternal {
+			e.triggerReconnect(fmt.Sprintf("被控端不可用 (%d)", code))
+		}
+		return fail(fmt.Errorf("tunnel rejected stream: %s (%d)", protocol.ErrorMessage(code), code))
 	}
+	e.logger.Debug("访问端业务流已建立", "request_id", h.RequestID, "dst", dst)
 	e.active.Add(1)
 	return &countedConn{Conn: stream, onClose: func(d int64) { e.active.Add(d) }}, nil
 }

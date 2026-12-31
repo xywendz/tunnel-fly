@@ -60,6 +60,20 @@ export class Status {
         if (/** @type {any} */(false)) {
             /**
              * @member
+             * @type {boolean}
+             */
+            this["connected"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["target_id"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
              * @type {string | undefined}
              */
             this["mode"] = undefined;

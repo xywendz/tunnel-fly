@@ -17,6 +17,11 @@ interface EndRow { name: string; token: string; routes: RouteRow[] }
 interface AgentStatus { running: boolean; client_id: number; detail: string; error?: string }
 interface SysStatus { logged_in: boolean; username: string; role: string; error?: string }
 interface TargetRow { id: string; name: string; token: string }
+type VisitorResult = ServiceResult & { logs?: string[] }
+interface ServiceStatus {
+  running: boolean; connected?: boolean; target_id?: string
+  mode?: string; server?: string; route_count?: number; local_addrs?: string[]; tun?: string
+}
 
 const emptySysStatus: SysStatus = { logged_in: false, username: '', role: '' }
 const emptyAgentStatus: AgentStatus = { running: false, client_id: 0, detail: '未运行' }
@@ -85,9 +90,10 @@ export default function App() {
 
   const [visitor, setVisitor] = useState<VisitorConfig>(new VisitorConfig())
   const [targets, setTargets] = useState<VisitorTargets>(new VisitorTargets())
-  const [visitorStatus, setVisitorStatus] = useState<ServiceResult | null>(null)
+  const [visitorStatus, setVisitorStatus] = useState<VisitorResult | null>(null)
   const [installCmd, setInstallCmd] = useState('')
   const [installing, setInstalling] = useState(false)
+  const [switching, setSwitching] = useState(false)
 
   const [appVersion, setAppVersion] = useState('')
   const [logs, setLogs] = useState<string[]>([])
@@ -126,6 +132,12 @@ export default function App() {
     }
   }
 
+  const pushLogLines = useCallback((lines?: string[]) => {
+    if (!lines?.length) return
+    const ts = new Date().toLocaleTimeString()
+    setLogs((prev) => [...prev.slice(-600), ...lines.map((l) => `${ts} ${l}`)])
+  }, [])
+
   useEffect(() => {
     SystemService.Load().then((s) => {
       setSys({ ...s })
@@ -146,7 +158,7 @@ export default function App() {
 
     Events.On('log', (ev: unknown) => {
       const data = (ev as { data?: unknown })?.data
-      setLogs((prev) => [...prev.slice(-600), `${new Date().toLocaleTimeString()} ${String(data ?? '')}`])
+      pushLogLines([String(data ?? '')])
     })
     Events.On('system-status', (ev: unknown) => {
       const data = (ev as { data?: unknown })?.data
@@ -156,13 +168,17 @@ export default function App() {
     const poll = () => {
       AgentService.Status().then((s) => setAgentStatus({ ...s })).catch(() => {})
       VisitorService.GetStatus()
-        .then((r) => setVisitorStatus(new ServiceResult(r)))
+        .then((r) => {
+          const res = new ServiceResult(r) as VisitorResult
+          pushLogLines(res.logs)
+          setVisitorStatus(res)
+        })
         .catch((e) => setVisitorStatus(new ServiceResult({ ok: false, message: String(e) })))
     }
     poll()
     const timer = setInterval(poll, 3000)
     return () => clearInterval(timer)
-  }, [notify])
+  }, [notify, pushLogLines])
 
   useEffect(() => { if (autoScroll) logEnd.current?.scrollIntoView() }, [logs, autoScroll, logFilter])
 
@@ -222,6 +238,10 @@ export default function App() {
     }))
   }
   const removeTarget = async (id: string) => {
+    if (switching) return
+    if (runningTargetId === id) {
+      await disconnect(true)
+    }
     const nextTargets = targetRows.filter((t) => t.id !== id)
     const next = new VisitorTargets({
       targets: nextTargets as never,
@@ -230,19 +250,52 @@ export default function App() {
     setTargets(next)
     await saveTargets(next, '已删除访问端被控端')
   }
-  const connectTarget = async (id: string) => {
-    if (visitorStatus?.status?.running && targets.selected !== id) {
-      await run(() => VisitorService.Stop())
+  const disconnect = async (silent = false) => {
+    if (switching) return
+    setSwitching(true)
+    try {
+      const res = await run(() => VisitorService.Stop())
+      if (res) {
+        const r = res as VisitorResult
+        pushLogLines(r.logs)
+        setVisitorStatus(r)
+        if (!silent) notify(r.message || '已断开连接', !r.ok)
+      }
+    } finally {
+      setSwitching(false)
     }
-    const next = new VisitorTargets({ ...targets, selected: id })
-    setTargets(next)
-    const saved = await saveTargets(next)
-    if (saved === null) return
-    const res = await run(() => VisitorService.StartTarget(id))
-    if (res) {
-      const r = res as ServiceResult
-      setVisitorStatus(r)
-      notify(r.message || '访问端已启动', !r.ok)
+  }
+
+  const connectTarget = async (id: string) => {
+    if (switching) return
+    setSwitching(true)
+    try {
+      // Only one controlled end may be active: always stop the running engine
+      // (and clear its split routes) before connecting to a new target.
+      if (vStatus?.running) {
+        const stopped = await run(() => VisitorService.Stop())
+        if (!stopped) return
+        const sr = stopped as VisitorResult
+        pushLogLines(sr.logs)
+        setVisitorStatus(sr)
+        if (!sr.ok) {
+          notify(sr.message || '断开旧连接失败，已取消切换', true)
+          return
+        }
+      }
+      const next = new VisitorTargets({ ...targets, selected: id })
+      setTargets(next)
+      const saved = await saveTargets(next)
+      if (saved === null) return
+      const res = await run(() => VisitorService.StartTarget(id))
+      if (res) {
+        const r = res as VisitorResult
+        pushLogLines(r.logs)
+        setVisitorStatus(r)
+        notify(r.message || '访问端已启动', !r.ok)
+      }
+    } finally {
+      setSwitching(false)
     }
   }
 
@@ -253,13 +306,14 @@ export default function App() {
       ...v,
       local_listeners: (v.local_listeners || []).map((r, j) => j === i ? { ...r, ...patch } : r) as never,
     }))
-  const stopVisitor = async () => {
-    const res = await run(() => VisitorService.Stop())
-    if (res) { setVisitorStatus(res as ServiceResult); notify((res as ServiceResult).message) }
-  }
   const cleanupRoutes = async () => {
     const res = await run(() => VisitorService.CleanupRoutes())
-    if (res) { setVisitorStatus(res as ServiceResult); notify((res as ServiceResult).message, !(res as ServiceResult).ok) }
+    if (res) {
+      const r = res as VisitorResult
+      pushLogLines(r.logs)
+      setVisitorStatus(r)
+      notify(r.message, !r.ok)
+    }
   }
   const installService = async () => {
     setInstalling(true)
@@ -270,9 +324,13 @@ export default function App() {
     }
   }
 
-  const vStatus = visitorStatus?.status
+  const vStatus = visitorStatus?.status as ServiceStatus | undefined
   const vRoutes = visitorStatus?.routes || []
-  const selectedTarget = targetRows.find((t) => t.id === targets.selected)
+  // The privileged service reports which target it actually started; never
+  // infer the active connection from the locally selected row alone.
+  const runningTargetId = vStatus?.running ? (vStatus.target_id || targets.selected) : ''
+  const connectedTargetId = vStatus?.connected ? runningTargetId : ''
+  const selectedTarget = targetRows.find((t) => t.id === runningTargetId || t.id === targets.selected)
   const visibleLogs = logFilter.trim()
     ? logs.filter((l) => l.toLowerCase().includes(logFilter.trim().toLowerCase()))
     : logs
@@ -313,8 +371,8 @@ export default function App() {
               title={agentStatus.detail}>
               <span className="status-dot" />Agent {agentStatus.client_id ? `#${agentStatus.client_id}` : agentStatus.error ? '失败' : '未运行'}
             </span>
-            <span className={`status-pill ${vStatus?.running ? 'ok' : ''}`} title={visitorStatus?.message || ''}>
-              <span className="status-dot" />Visitor {vStatus?.running ? '运行中' : '未运行'}
+            <span className={`status-pill ${vStatus?.connected ? 'ok' : vStatus?.running ? 'warn' : ''}`} title={visitorStatus?.message || ''}>
+              <span className="status-dot" />Visitor {vStatus?.connected ? '已连接' : vStatus?.running ? '重连中' : '未运行'}
             </span>
           </div>
         </header>
@@ -418,7 +476,7 @@ export default function App() {
 
               <div className="card">
                 <div className="card-head">
-                  <div className="section-title"><h3>目标被控端</h3><Hint text="输入被控端 Agent 自行设置并上报的配对 Token，任意已登录用户均可连接该被控端；点击「连接」即切换当前目标并启动代理。" /></div>
+                  <div className="section-title"><h3>目标被控端</h3><Hint text="输入被控端 Agent 自行设置并上报的配对 Token，任意已登录用户均可连接该被控端；同一时刻只能连接一个被控端，切换目标时会自动断开旧连接并清理其分流路由。" /></div>
                   <div className="row">
                     <button className="btn sm primary" onClick={addTarget}>+ 添加被控端</button>
                     <button className="btn sm" onClick={() => saveTargets(new VisitorTargets(targets), '目标被控端列表已保存（token 经 DPAPI 加密）')}>保存列表</button>
@@ -429,15 +487,19 @@ export default function App() {
                     <thead><tr><th>名称</th><th>配对 Token</th><th>状态</th><th>操作</th></tr></thead>
                     <tbody>
                       {targetRows.map((t) => {
-                        const active = vStatus?.running && targets.selected === t.id
+                        const selected = targets.selected === t.id
+                        const active = connectedTargetId === t.id
+                        const reconnecting = runningTargetId === t.id && !active
                         return (
-                          <tr key={t.id} className={targets.selected === t.id ? 'selected-row' : ''}>
+                          <tr key={t.id} className={(active || reconnecting || selected) ? 'selected-row' : ''}>
                             <td><input value={t.name} onChange={(e) => patchTarget(t.id, { name: e.target.value })} placeholder="例如：办公室主机" /></td>
                             <td><input className="mono" type="password" value={t.token} onChange={(e) => patchTarget(t.id, { token: e.target.value })} placeholder="被控端上报的配对 token" /></td>
-                            <td><span className={`status-pill ${active ? 'ok' : ''}`}>{active ? '当前连接' : '未连接'}</span></td>
+                            <td><span className={`status-pill ${active ? 'ok' : reconnecting ? 'warn' : ''}`}>{active ? '当前连接' : reconnecting ? '被控端离线 / 重连中' : '未连接'}</span></td>
                             <td><div className="row">
-                              <button className="btn sm primary" onClick={() => connectTarget(t.id)}>{active ? '重新连接' : '连接'}</button>
-                              <button className="btn sm danger" onClick={() => removeTarget(t.id)}>删除</button>
+                              {runningTargetId === t.id
+                                ? <button className="btn sm danger" onClick={() => disconnect()} disabled={switching}>断开连接</button>
+                                : <button className="btn sm primary" onClick={() => connectTarget(t.id)} disabled={switching}>连接</button>}
+                              <button className="btn sm danger" onClick={() => removeTarget(t.id)} disabled={switching}>删除</button>
                             </div></td>
                           </tr>
                         )
@@ -454,12 +516,12 @@ export default function App() {
                   <div className="row">
                     <span className={`status-pill ${installing ? '' : visitorStatus?.ok ? 'ok' : 'err'}`}>{installing ? '安装中（请确认 UAC）' : visitorStatus?.ok ? 'IPC 已连接' : '服务未就绪'}</span>
                     {!visitorStatus?.ok && <button className="btn sm primary" onClick={installService} disabled={installing}>{installing ? '安装中...' : '一键安装服务'}</button>}
-                    {vStatus?.running && <button className="btn sm danger" onClick={stopVisitor}>停止代理</button>}
-                    <button className="btn sm" onClick={cleanupRoutes}>清理残留路由</button>
+                    <button className="btn sm" onClick={cleanupRoutes} disabled={switching}>清理残留路由</button>
                   </div>
                 </div>
                 {vStatus?.running && (
-                  <div className="row mono muted">
+                  <div className="row mono muted" style={{ marginTop: 8 }}>
+                    <span className={`status-pill ${vStatus.connected ? 'ok' : 'warn'}`}>{vStatus.connected ? '已连接被控端' : '连接已断开，自动重连中'}</span>
                     <span>当前目标: {selectedTarget?.name || '—'}</span>
                     <span>模式: {vStatus.mode}</span>
                     <span>服务端: {vStatus.server}</span>
@@ -559,7 +621,7 @@ export default function App() {
           {tab === 'logs' && (
             <div className="card fill">
               <div className="card-head">
-                <div className="section-title"><h3>实时日志</h3><Hint text="汇总 System / Agent / Visitor 的登录、握手、网段注册与异常事件，最近保留 600 条。" /></div>
+                <div className="section-title"><h3>实时日志</h3><Hint text="汇总 System / Agent / Visitor 的连接、断开、自动重连、握手、网段注册与异常事件，最近保留 600 条。" /></div>
                 <div className="row">
                   <input value={logFilter} onChange={(e) => setLogFilter(e.target.value)} placeholder="过滤关键词" style={{ width: 160 }} />
                   <label><input type="checkbox" checked={autoScroll} onChange={(e) => setAutoScroll(e.target.checked)} /> 自动滚动</label>
