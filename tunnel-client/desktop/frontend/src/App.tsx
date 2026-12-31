@@ -183,7 +183,7 @@ export default function App() {
   const [autoScroll, setAutoScroll] = useState(true)
   const [toast, setToast] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
-  const logEnd = useRef<HTMLDivElement | null>(null)
+  const logBoxRef = useRef<HTMLDivElement | null>(null)
   const prevVisitorOk = useRef<boolean | null>(null)
 
   // Error messages stay visible until a later successful operation clears them
@@ -269,7 +269,23 @@ export default function App() {
     return () => clearInterval(timer)
   }, [notify, pushLogLines])
 
-  useEffect(() => { if (autoScroll) logEnd.current?.scrollIntoView() }, [logs, autoScroll, logFilter])
+  // When the live-log tab is opened, always jump to the newest line (even if
+  // the user previously turned 自动滚动 off); subsequent live updates follow
+  // the 自动滚动 toggle.
+  useEffect(() => {
+    if (tab !== 'logs') return
+    const el = logBoxRef.current
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    const raf = requestAnimationFrame(() => { el.scrollTop = el.scrollHeight })
+    return () => cancelAnimationFrame(raf)
+  }, [tab])
+
+  useEffect(() => {
+    if (tab !== 'logs' || !autoScroll) return
+    const el = logBoxRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [tab, logs, autoScroll, logFilter])
 
   // Poll the active file transfer every 300ms until it reaches a terminal state.
   useEffect(() => {
@@ -1257,9 +1273,8 @@ export default function App() {
                   <button className="btn sm" onClick={() => setLogs([])}>清空</button>
                 </div>
               </div>
-              <div className="logbox">
+              <div className="logbox" ref={logBoxRef}>
                 {visibleLogs.length === 0 ? '等待隧道事件...' : visibleLogs.join('\n')}
-                <div ref={logEnd} />
               </div>
             </div>
           )}
