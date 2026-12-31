@@ -125,7 +125,7 @@ func defaultVisitorConfig() VisitorConfig {
 		MTU:              1420,
 		ConflictPolicy:   "reject",
 		FailClosed:       true,
-		MaxStreams:       256,
-		NewStreamsPerSec: 50,
+		MaxStreams:       1024,
+		NewStreamsPerSec: 200,
 	}
 }

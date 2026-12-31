@@ -163,6 +163,13 @@ func LoadConfig() (SystemConfig, string, ControlledEnd, VisitorConfig, VisitorTa
 		vis.NewStreamsPerSec = sc.LegacyNewStreams
 		vis.LocalListeners = sc.LegacyListeners
 	}
+	// Older builds defaulted to 256 streams / 50 new streams per second, which a
+	// browser loading one page can exhaust (SYN bursts trigger RST + retries).
+	// Upgrade configs that still carry those untouched defaults.
+	if vis.MaxStreams == 256 && vis.NewStreamsPerSec == 50 {
+		vis.MaxStreams = 1024
+		vis.NewStreamsPerSec = 200
+	}
 	return sys, password, end, vis, targets, nil
 }
 

@@ -13,8 +13,8 @@ tun:
   conflict_policy: "reject"
   fail_closed: true
 limits:
-  max_streams: 256
-  new_streams_per_sec: 50
+  max_streams: 1024
+  new_streams_per_sec: 200
 p2p:
   enabled: true                  # 文件传输优先尝试 P2P 直连
   connect_timeout: "3s"          # 单次直连尝试总预算

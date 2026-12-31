@@ -34,8 +34,16 @@ Push-Location $desktop
 try {
     # ---- 1. Generate Wails3 bindings from the Go services ----
     Write-Host "==> Generating Wails3 bindings"
-    wails3 generate bindings
-    if ($LASTEXITCODE -ne 0) { throw "wails3 generate bindings failed" }
+    # wails3 occasionally fails its first package load (stale Go build cache /
+    # locked bindings directory), so retry a couple of times before giving up.
+    $bindingsOk = $false
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        wails3 generate bindings
+        if ($LASTEXITCODE -eq 0) { $bindingsOk = $true; break }
+        Write-Host "==> wails3 generate bindings failed (attempt $attempt, exit $LASTEXITCODE)"
+        Start-Sleep -Seconds 2
+    }
+    if (-not $bindingsOk) { throw "wails3 generate bindings failed" }
 
     # ---- 2. Build the React frontend embedded via //go:embed all:frontend/dist ----
     Write-Host "==> Building frontend"

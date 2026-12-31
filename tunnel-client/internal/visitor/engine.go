@@ -567,9 +567,19 @@ func (e *Engine) keepAlive(ctrl net.Conn, hb time.Duration) {
 	}
 }
 
-func (e *Engine) allowNewStream() bool {
-	if int(e.active.Load()) >= e.cfg.MaxStreams {
-		return false
+var (
+	errVisitorStreamQuota = errors.New("visitor stream quota exceeded")
+	errVisitorStreamRate  = errors.New("visitor new-stream rate limit exceeded")
+)
+
+// allowNewStream admits a new yamux stream when both the concurrency cap and
+// the new-stream rate limit allow it. The returned error includes the observed
+// values so logs can tell quota exhaustion from rate limiting. A rate token is
+// consumed only when a stream is actually about to be opened.
+func (e *Engine) allowNewStream() error {
+	active := int(e.active.Load())
+	if active >= e.cfg.MaxStreams {
+		return fmt.Errorf("%w (active=%d, limit=%d)", errVisitorStreamQuota, active, e.cfg.MaxStreams)
 	}
 	now := time.Now()
 	e.rateMu.Lock()
@@ -579,10 +589,10 @@ func (e *Engine) allowNewStream() bool {
 		e.rateCount = 0
 	}
 	if e.rateCount >= e.cfg.NewStreamsPerSec {
-		return false
+		return fmt.Errorf("%w (limit=%d/s, active=%d, max=%d)", errVisitorStreamRate, e.cfg.NewStreamsPerSec, active, e.cfg.MaxStreams)
 	}
 	e.rateCount++
-	return true
+	return nil
 }
 
 func (e *Engine) matchRoute(dst netip.AddrPort) (uint32, string, string, bool) {
@@ -609,9 +619,6 @@ func (e *Engine) dialTunnel(src, dst netip.AddrPort, _ uint32) (net.Conn, error)
 		e.logger.Warn("访问端业务流建立失败", "dst", dst, "err", err)
 		return nil, err
 	}
-	if !e.allowNewStream() {
-		return fail(errors.New("visitor stream quota or rate limit exceeded"))
-	}
 	routeID, _, _, ok := e.matchRoute(dst)
 	if !ok {
 		return fail(fmt.Errorf("destination %s not in effective routes", dst))
@@ -621,6 +628,9 @@ func (e *Engine) dialTunnel(src, dst netip.AddrPort, _ uint32) (net.Conn, error)
 	e.mu.Unlock()
 	if sess == nil || sess.IsClosed() {
 		return fail(errors.New("visitor tunnel is disconnected (fail-closed)"))
+	}
+	if err := e.allowNewStream(); err != nil {
+		return fail(err)
 	}
 	stream, err := sess.OpenStream()
 	if err != nil {

@@ -117,10 +117,10 @@ func (c *Config) normalize() error {
 		c.ConflictPolicy = "reject"
 	}
 	if c.MaxStreams <= 0 {
-		c.MaxStreams = 256
+		c.MaxStreams = 1024
 	}
 	if c.NewStreamsPerSec <= 0 {
-		c.NewStreamsPerSec = 50
+		c.NewStreamsPerSec = 200
 	}
 	if c.HeartbeatInterval <= 0 {
 		c.HeartbeatInterval = 15 * time.Second

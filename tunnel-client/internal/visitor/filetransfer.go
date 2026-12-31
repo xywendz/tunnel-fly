@@ -336,14 +336,14 @@ func (e *Engine) openFileTransferStream(ctx context.Context) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
-	if !e.allowNewStream() {
-		return fail(errors.New("访问端流配额或新建速率超限"))
-	}
 	e.mu.Lock()
 	sess := e.sess
 	e.mu.Unlock()
 	if sess == nil || sess.IsClosed() {
 		return fail(errors.New("访问端隧道未连接（fail-closed）"))
+	}
+	if err := e.allowNewStream(); err != nil {
+		return fail(fmt.Errorf("访问端流配额或新建速率超限: %w", err))
 	}
 	stream, err := sess.OpenStream()
 	if err != nil {

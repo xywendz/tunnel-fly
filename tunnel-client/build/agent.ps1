@@ -45,6 +45,10 @@ foreach ($t in $Targets) {
 $Targets = $normalized
 
 Write-Host "==> Generating build-time TLS certificate"
+# gencert is a host tool: drop any caller-supplied cross-compile GOOS/GOARCH so
+# "go run" produces a native Windows .exe instead of a foreign binary.
+Remove-Item Env:GOOS -ErrorAction SilentlyContinue
+Remove-Item Env:GOARCH -ErrorAction SilentlyContinue
 go run ./build/gencert
 if ($LASTEXITCODE -ne 0) { throw "gencert failed" }
 
