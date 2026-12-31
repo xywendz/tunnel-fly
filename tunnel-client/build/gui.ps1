@@ -158,3 +158,21 @@ if ($needCopy) {
     }
 }
 Write-Host "WinTUN DLL ready: $wintunOut"
+
+# ---- 8. Optional Windows installer (NSIS) ----
+# Requires NSIS 3 (makensis). Set TF_NO_INSTALLER=1 to skip.
+if ($env:TF_NO_INSTALLER -ne '1') {
+    if ($arch -eq "amd64") {
+        $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+        if ($makensis) {
+            Write-Host "==> Building Windows installer (NSIS)"
+            & (Join-Path $PSScriptRoot "installer.ps1")
+        }
+        else {
+            Write-Host "==> makensis not found; skipping installer. Install NSIS 3 and add it to PATH, or set TF_NO_INSTALLER=1 to silence."
+        }
+    }
+    else {
+        Write-Host "==> Skipping installer (only amd64 is packaged)"
+    }
+}

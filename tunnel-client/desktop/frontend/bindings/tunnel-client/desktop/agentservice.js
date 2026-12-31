@@ -19,17 +19,9 @@ import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Cr
 import * as $models from "./models.js";
 
 /**
- * AutoStart brings the controlled end online on app launch when a saved
- * configuration exists. The agent does not require any user login.
- * @returns {$CancellablePromise<void>}
- */
-export function AutoStart() {
-    return $Call.ByID(156248089);
-}
-
-/**
  * Restart stops the current agent (if any) and starts it again with the latest
- * server address / configuration.
+ * server address / configuration. The agent is never started automatically:
+ * it only restarts here when the user had already started it in this session.
  * @returns {$CancellablePromise<void>}
  */
 export function Restart() {

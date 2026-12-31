@@ -74,8 +74,8 @@ export function Login(username, password) {
 }
 
 /**
- * Logout clears the runtime user session. The locally saved credentials stay
- * so the next start can log in silently; the controlled-end agent keeps
+ * Logout clears the runtime user session and the locally saved password so
+ * the next start requires logging in again. The controlled-end agent keeps
  * running because it no longer depends on a user login.
  * @returns {$CancellablePromise<void>}
  */

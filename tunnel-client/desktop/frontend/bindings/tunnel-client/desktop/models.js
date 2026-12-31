@@ -396,6 +396,13 @@ export class SystemStatus {
              */
             this["logged_in"] = false;
         }
+        if (!("configured" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["configured"] = false;
+        }
         if (!("username" in $$source)) {
             /**
              * @member

@@ -95,10 +95,13 @@ cd desktop && build-desktop.bat
 ```bash
 bash build/agent.sh     # 仅交叉编译被控端 Agent（默认 8 个平台目标，见「四、被控端 Agent 交叉编译」）
 bash build/cli.sh       # 8 个 CLI 交叉编译产物（agent + visitor + Windows 特权服务）
-pwsh build/gui.ps1      # Windows 桌面 GUI（TunnelFly.exe）
+pwsh build/gui.ps1      # Windows 桌面 GUI（TunnelFly.exe）+ 访问端特权服务 + WinTUN；若已安装 NSIS 同时产出安装程序
+pwsh build/installer.ps1 # 仅重新打包 Windows 安装程序（读取 dist/ 下已有产物）
 bash build/verify.sh    # Go/vet/test、Wails bindings、前端构建、交叉编译全量校验
 (cd tests && GOWORK=off go test ./...)  # 跨模块端到端测试
 ```
+
+**Windows 安装程序（NSIS）**：`build/gui.ps1` 末尾会调用 `build/installer.ps1`，把 `dist/` 中的 `TunnelFly.exe`、`tunnel-visitor-svc.exe`、`wintun.dll` 打包为 `tunnel-client/dist/TunnelFly-setup-windows-amd64.exe`（需安装 NSIS 3 并确保 `makensis` 在 PATH 中；未安装时自动跳过，设置 `TF_NO_INSTALLER=1` 可显式跳过）。安装程序为 per-machine（需要管理员权限），默认安装到 `C:\Program Files\TunnelFly`，创建开始菜单与桌面快捷方式并写入「应用和卸载」；安装时会给当前用户授予安装目录的修改权限，便于 GUI 原地更新；安装前会自动结束正在运行的 `TunnelFly.exe` 并停止 `TunnelFlyVisitor` 服务以释放被占用的 exe / dll。访问端特权服务仍需在 GUI 中点击「一键安装服务」注册（安装程序不主动注册 LocalSystem 服务）；卸载时会先停止并删除 `TunnelFlyVisitor` 服务与安装目录，`%APPDATA%\TunnelFly` 与 `%ProgramData%\TunnelFly` 中的配置会保留。
 
 GitHub Actions 工作流位于仓库根目录 `.github/workflows/build.yml`，触发 `push tags v*` / `PR` / `workflow_dispatch`，发布时生成各平台归档与 `checksums.txt`。更详细的主机代理方案见 `docs/05-访问端主机流量代理技术方案.md`。
 
