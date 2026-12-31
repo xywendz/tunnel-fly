@@ -38,6 +38,11 @@ button, input, select { font: inherit; color: inherit; }
 .nav button:hover { background: #1e293b; color: #fff; }
 .nav button.active { background: var(--primary); color: #fff; }
 .side-foot { padding: 10px; border-top: 1px solid #1e293b; font-size: 11px; color: #94a3b8; }
+.side-foot-value {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  cursor: pointer; color: #e2e8f0; margin-top: 2px;
+}
+.side-foot-value:hover { color: #fff; }
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .topbar {
   min-height: 54px; background: var(--surface); border-bottom: 1px solid var(--border);
@@ -281,3 +286,71 @@ td input, td select { min-width: 70px; }
 @media (max-width: 720px) {
   .transfer-dest { grid-template-columns: 1fr; }
 }
+
+/* System onboarding (server address -> login) and account settings */
+.setup-wrap { max-width: 560px; width: 100%; margin: 12px auto 0; }
+.steps {
+  display: flex; align-items: center; gap: 8px; margin-bottom: 14px;
+  padding: 10px 14px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.step { display: flex; align-items: center; gap: 8px; color: var(--muted); font-weight: 550; white-space: nowrap; }
+.step-index {
+  width: 22px; height: 22px; flex: none; border-radius: 50%;
+  display: grid; place-items: center; font-size: 11px; font-weight: 700;
+  background: var(--surface-alt); border: 1px solid var(--border); color: var(--muted);
+}
+.step.active { color: var(--text); }
+.step.active .step-index { background: var(--primary); border-color: var(--primary); color: #fff; }
+.step.done { color: #15803d; }
+.step.done .step-index { background: #dcfce7; border-color: #bbf7d0; color: #15803d; }
+.step-line { flex: 1; min-width: 24px; height: 1px; background: var(--border); }
+
+.setup-card { padding: 20px 22px; }
+.setup-head { margin-bottom: 16px; }
+.setup-head h3 { margin: 0 0 6px; font-size: 16px; }
+.setup-head p { margin: 0; font-size: 12px; line-height: 1.65; }
+.setup-input { padding: 10px 12px; font-size: 13px; }
+.setup-actions { margin-top: 4px; }
+.setup-submit { min-width: 110px; padding: 8px 18px; }
+
+.server-chip {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 9px 12px; margin-bottom: 14px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface-alt);
+}
+.server-chip-label { font-size: 11px; font-weight: 600; color: var(--muted); flex: none; }
+.server-chip-addr { flex: 1; min-width: 140px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.server-chip input { flex: 1; min-width: 160px; }
+
+.account-wrap { max-width: 640px; width: 100%; margin: 12px auto 0; }
+.account-card {
+  display: flex; align-items: center; gap: 14px;
+  padding: 18px 20px;
+}
+.account-avatar {
+  width: 48px; height: 48px; flex: none; border-radius: 50%;
+  display: grid; place-items: center; font-size: 20px; font-weight: 700;
+  background: #dbeafe; border: 1px solid #bfdbfe; color: var(--primary);
+}
+.account-meta { flex: 1; min-width: 0; }
+.account-label { font-size: 11px; font-weight: 600; color: var(--muted); }
+.account-name {
+  font-size: 18px; font-weight: 650; margin-top: 2px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.settings-card .card-head { margin-bottom: 4px; }
+.setting-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  padding: 14px 0; border-bottom: 1px dashed var(--border);
+}
+.setting-row:last-of-type { border-bottom: 0; padding-bottom: 4px; }
+.setting-info { flex: 1; min-width: 0; }
+.setting-title { font-weight: 600; }
+.setting-value { margin-top: 3px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Visitor targets: read-only rows with inline edit mode */
+.target-name { font-weight: 600; }
+.token-mask { letter-spacing: 2px; color: var(--muted); cursor: default; }
+.editing-row td { background: #fffbeb; }
+.editing-row td:first-child { box-shadow: inset 3px 0 0 var(--warn); }

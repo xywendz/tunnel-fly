@@ -196,14 +196,16 @@ func (s *SystemService) Login(username, password string) (LoginResult, error) {
 	return LoginResult{OK: true, Role: out.Data.Role, Message: "登录成功"}, nil
 }
 
-// Logout clears the runtime user session. The locally saved credentials stay
-// so the next start can log in silently; the controlled-end agent keeps
+// Logout clears the runtime user session and the locally saved password so
+// the next start requires logging in again. The controlled-end agent keeps
 // running because it no longer depends on a user login.
 func (s *SystemService) Logout() {
 	s.mu.Lock()
 	s.loggedIn = false
 	s.role = ""
 	s.loginError = ""
+	s.password = ""
+	s.sys.Password = ""
 	s.epoch++
 	_ = s.persistLocked()
 	s.emitStatusLocked()
@@ -224,7 +226,13 @@ func (s *SystemService) Status() SystemStatus {
 }
 
 func (s *SystemService) statusLocked() SystemStatus {
-	return SystemStatus{LoggedIn: s.loggedIn, Username: s.sys.Username, Role: s.role, Error: s.loginError}
+	return SystemStatus{
+		LoggedIn:   s.loggedIn,
+		Configured: s.configured,
+		Username:   s.sys.Username,
+		Role:       s.role,
+		Error:      s.loginError,
+	}
 }
 
 // GetEnd returns the single controlled-end configuration of this client.

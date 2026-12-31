@@ -5,6 +5,8 @@ services:
       dockerfile: Dockerfile
     container_name: tunnel-server
     restart: unless-stopped
+    # Run an init (tini) as PID 1 so orphaned child processes are always reaped.
+    init: true
     ports:
       # 容器内部监听 8443（非特权端口），宿主机 443 对外提供 WSS 隧道 + REST API
       - "1443:8443"
@@ -15,8 +17,10 @@ services:
       - tunnel-data:/data
       # 启动前执行：cp tunnel-server/config.yml.example tunnel-server/config.yml
       - ./tunnel-server/config.yml:/data/config.yml:ro
+    # curl instead of busybox wget: busybox wget leaks ssl_client zombies on
+    # HTTPS health checks inside Docker (PID 1 does not reap them).
     healthcheck:
-      test: ["CMD", "wget", "-q", "--no-check-certificate", "-O", "/dev/null", "https://127.0.0.1:8443/health"]
+      test: ["CMD", "curl", "-fsS", "-k", "-o", "/dev/null", "https://127.0.0.1:8443/health"]
       interval: 30s
       timeout: 5s
       retries: 3

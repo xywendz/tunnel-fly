@@ -15,7 +15,7 @@ interface RouteRow {
 interface ListenerRow { listen: string; target: string }
 interface EndRow { name: string; host_id: string; token: string; receive_dir: string; routes: RouteRow[] }
 interface AgentStatus { running: boolean; client_id: number; host_id?: string; token?: string; receive_dir?: string; detail: string; error?: string }
-interface SysStatus { logged_in: boolean; username: string; role: string; error?: string }
+interface SysStatus { logged_in: boolean; configured: boolean; username: string; role: string; error?: string }
 interface TargetRow { id: string; name: string; host_id: string; token: string }
 interface PickedFile { path: string; name: string; size: number }
 interface TransferRow {
@@ -30,7 +30,7 @@ interface ServiceStatus {
   mode?: string; server?: string; route_count?: number; local_addrs?: string[]; tun?: string
 }
 
-const emptySysStatus: SysStatus = { logged_in: false, username: '', role: '' }
+const emptySysStatus: SysStatus = { logged_in: false, configured: false, username: '', role: '' }
 const emptyAgentStatus: AgentStatus = { running: false, client_id: 0, host_id: '', token: '', detail: '未运行' }
 const newId = () => (typeof crypto !== 'undefined' && crypto.randomUUID)
   ? crypto.randomUUID()
@@ -82,6 +82,22 @@ function FileIcon({ size = 20 }: { size?: number }) {
   )
 }
 
+// Two-step onboarding indicator shown before the user is logged in.
+function SetupSteps({ current }: { current: 0 | 1 }) {
+  const steps = ['配置服务端地址', '用户登录']
+  return (
+    <div className="steps">
+      {steps.map((label, i) => (
+        <div key={label} className={`step ${i === current ? 'active' : i < current ? 'done' : ''}`}>
+          <span className="step-index">{i < current ? '✓' : i + 1}</span>
+          <span className="step-label">{label}</span>
+          {i < steps.length - 1 && <span className="step-line" />}
+        </div>
+      ))}
+    </div>
+  )
+}
+
 // Compact "?" explanation: shows on hover, can be pinned by clicking.
 function Hint({ text }: { text: string }) {
   const [hover, setHover] = useState(false)
@@ -127,10 +143,15 @@ function Section({ title, hint, defaultOpen = false, right, children, className 
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('system')
-  const [sys, setSys] = useState({ server_address: 'wss://127.0.0.1:8443', username: '', password: '', remember: true })
+  const [sys, setSys] = useState({ server_address: '', username: '', password: '', remember: true })
   const [sysStatus, setSysStatus] = useState<SysStatus>(emptySysStatus)
   const [loginUser, setLoginUser] = useState('')
   const [loginPass, setLoginPass] = useState('')
+  const [booted, setBooted] = useState(false)
+  const [addrDraft, setAddrDraft] = useState('')
+  const [editingAddr, setEditingAddr] = useState(false)
+  const [savingAddr, setSavingAddr] = useState(false)
+  const [loggingIn, setLoggingIn] = useState(false)
 
   const [end, setEnd] = useState<EndRow>({ name: '', host_id: '', token: '', receive_dir: '', routes: [] })
   const [agentStatus, setAgentStatus] = useState<AgentStatus>(emptyAgentStatus)
@@ -142,8 +163,13 @@ export default function App() {
 
   const [visitor, setVisitor] = useState<VisitorConfig>(new VisitorConfig())
   const [targets, setTargets] = useState<VisitorTargets>(new VisitorTargets())
-  // Per-target plaintext reveal toggle for the visitor pairing token field.
-  const [revealedTokens, setRevealedTokens] = useState<Record<string, boolean>>({})
+  // Visitor targets are shown read-only by default; only the row being
+  // edited switches to inputs (draft is discarded on cancel).
+  const [editingTargetId, setEditingTargetId] = useState<string | null>(null)
+  const [targetDraft, setTargetDraft] = useState<TargetRow | null>(null)
+  const [newTargetId, setNewTargetId] = useState<string | null>(null)
+  const [revealedDraftToken, setRevealedDraftToken] = useState(false)
+  const [savingTarget, setSavingTarget] = useState(false)
   const [visitorStatus, setVisitorStatus] = useState<VisitorResult | null>(null)
   const [installCmd, setInstallCmd] = useState('')
   const [installing, setInstalling] = useState(false)
@@ -213,7 +239,8 @@ export default function App() {
           if (!r.ok) notify(r.message || '自动登录失败', true)
         }).catch(() => {})
       }
-    }).catch((e) => notify(String(e), true))
+      setBooted(true)
+    }).catch((e) => { notify(String(e), true); setBooted(true) })
     VisitorService.InstallCommand().then(setInstallCmd).catch(() => {})
     UpdateService.Version().then(setAppVersion).catch(() => {})
 
@@ -289,19 +316,71 @@ export default function App() {
     prevVisitorOk.current = ok ?? null
   }, [visitorStatus?.ok])
 
-  const updateSys = (patch: Partial<typeof sys>) => setSys((s) => ({ ...s, ...patch }))
   const updateEnd = (patch: Partial<EndRow>) => setEnd((e) => ({ ...e, ...patch }))
-  const login = async () => {
-    const saved = await run(() => SystemService.Save({ ...sys, username: loginUser, password: loginPass } as never))
-    if (saved === null) return
-    const res = await run(() => SystemService.Login(loginUser, loginPass))
-    if (res) {
-      const r = res as { ok: boolean; message: string }
-      notify(r.message || (r.ok ? '登录成功' : '登录失败'), !r.ok)
-      setSys((s) => ({ ...s, username: loginUser, password: loginPass }))
+
+  const refreshSysStatus = async () => {
+    try {
+      const st = await SystemService.Status()
+      setSysStatus({ ...emptySysStatus, ...st })
+      return st
+    } catch {
+      return null
     }
   }
-  const logout = () => run(() => SystemService.Logout(), '已停止会话与被控端（本地凭据仍保留，下次启动自动登录）')
+
+  // Persist a new server address (first-time setup or change from settings).
+  // Changing the address invalidates the runtime session, so the page falls
+  // back to the login step afterwards.
+  const saveServerAddress = async (raw: string, okMsg: string) => {
+    const addr = raw.trim()
+    if (!addr) { notify('请先填写服务端地址', true); return false }
+    if (!/^(wss|https):\/\//i.test(addr)) {
+      notify('服务端地址需以 wss:// 开头，例如 wss://server.example.com:8443', true)
+      return false
+    }
+    setSavingAddr(true)
+    try {
+      const saved = await run(() => SystemService.Save({
+        server_address: addr, username: loginUser.trim(), password: loginPass, remember: true,
+      } as never))
+      if (saved === null) return false
+      setSys((s) => ({ ...s, server_address: addr }))
+      await refreshSysStatus()
+      notify(okMsg)
+      return true
+    } finally {
+      setSavingAddr(false)
+    }
+  }
+
+  const login = async () => {
+    if (!loginUser.trim()) { notify('请输入用户名', true); return }
+    if (!loginPass) { notify('请输入密码', true); return }
+    setLoggingIn(true)
+    try {
+      const res = await run(() => SystemService.Login(loginUser.trim(), loginPass))
+      if (res) {
+        const r = res as { ok: boolean; message: string }
+        await refreshSysStatus()
+        if (r.ok) {
+          setSys((s) => ({ ...s, username: loginUser.trim(), password: loginPass }))
+          notify(`登录成功，欢迎 ${loginUser.trim()}`)
+        } else {
+          notify(r.message || '登录失败', true)
+        }
+      }
+    } finally {
+      setLoggingIn(false)
+    }
+  }
+  const logout = async () => {
+    const res = await run(() => SystemService.Logout(), '已退出登录')
+    if (res === null) return
+    setLoginPass('')
+    setSys((s) => ({ ...s, password: '' }))
+    setEditingAddr(false)
+    await refreshSysStatus()
+  }
 
   const saveEnd = () => run(() => SystemService.SaveEnd(end as unknown as ControlledEnd), '被控端配置已保存')
   const startAgent = async () => {
@@ -325,23 +404,81 @@ export default function App() {
   const targetRows = (targets.targets || []) as unknown as TargetRow[]
   const saveTargets = (vt: VisitorTargets, msg?: string) =>
     run(() => SystemService.SaveVisitorTargets(vt), msg)
-  const patchTarget = (id: string, patch: Partial<TargetRow>) =>
-    setTargets((t) => new VisitorTargets({
-      ...t,
-      targets: (t.targets || []).map((x) => x.id === id ? { ...x, ...patch } : x) as never,
-    }))
+  const patchDraft = (patch: Partial<TargetRow>) =>
+    setTargetDraft((d) => (d ? { ...d, ...patch } : d))
+  const startEditTarget = (t: TargetRow) => {
+    if (switching || savingTarget) return
+    setEditingTargetId(t.id)
+    setTargetDraft({ id: t.id, name: t.name || '', host_id: t.host_id || '', token: t.token || '' })
+    setNewTargetId(null)
+    setRevealedDraftToken(false)
+  }
   const addTarget = () => {
+    if (switching || savingTarget) return
+    if (editingTargetId) {
+      notify('请先保存或取消当前正在编辑的被控端', true)
+      return
+    }
     const t = new VisitorTarget({ id: newId(), name: '', host_id: '', token: '' })
     setTargets((prev) => new VisitorTargets({
+      ...prev,
       targets: [...(prev.targets || []), t] as never,
-      selected: prev.selected || t.id,
     }))
+    setEditingTargetId(t.id)
+    setTargetDraft({ id: t.id, name: '', host_id: '', token: '' })
+    setNewTargetId(t.id)
+    setRevealedDraftToken(false)
+  }
+  const cancelEditTarget = () => {
+    if (newTargetId && editingTargetId === newTargetId) {
+      setTargets((prev) => new VisitorTargets({
+        ...prev,
+        targets: (prev.targets || []).filter((x) => x.id !== newTargetId) as never,
+      }))
+    }
+    setEditingTargetId(null)
+    setTargetDraft(null)
+    setNewTargetId(null)
+    setRevealedDraftToken(false)
+  }
+  const saveEditTarget = async () => {
+    if (!targetDraft || savingTarget) return
+    const hostID = targetDraft.host_id.trim()
+    const token = targetDraft.token.trim()
+    if (!hostID || !token) {
+      notify('请填写主机ID 与配对 Token', true)
+      return
+    }
+    const saved: TargetRow = {
+      id: targetDraft.id,
+      name: targetDraft.name.trim(),
+      host_id: hostID,
+      token,
+    }
+    const isNew = editingTargetId === newTargetId
+    const next = new VisitorTargets({
+      targets: targetRows.map((t) => (t.id === saved.id ? saved : t)) as never,
+      selected: targets.selected || (isNew ? saved.id : ''),
+    })
+    setSavingTarget(true)
+    try {
+      const res = await saveTargets(next, '目标被控端已保存')
+      if (res === null) return
+      setTargets(next)
+      setEditingTargetId(null)
+      setTargetDraft(null)
+      setNewTargetId(null)
+      setRevealedDraftToken(false)
+    } finally {
+      setSavingTarget(false)
+    }
   }
   const removeTarget = async (id: string) => {
     if (switching) return
     if (runningTargetId === id) {
       await disconnect(true)
     }
+    if (editingTargetId === id) cancelEditTarget()
     const nextTargets = targetRows.filter((t) => t.id !== id)
     const next = new VisitorTargets({
       targets: nextTargets as never,
@@ -368,6 +505,10 @@ export default function App() {
 
   const connectTarget = async (id: string) => {
     if (switching) return
+    if (editingTargetId) {
+      notify('请先保存或取消当前正在编辑的被控端', true)
+      return
+    }
     setSwitching(true)
     try {
       // Only one controlled end may be active: always stop the running engine
@@ -498,6 +639,15 @@ export default function App() {
   const visibleLogs = logFilter.trim()
     ? logs.filter((l) => l.toLowerCase().includes(logFilter.trim().toLowerCase()))
     : logs
+  // Onboarding steps: server address must be configured before the login
+  // form is shown; once logged in only the username is shown on the main view.
+  const sysConfigured = sysStatus.configured && !!sys.server_address.trim()
+  const sysStep: 'loading' | 'server' | 'login' | 'ready' =
+    !booted ? 'loading' : !sysConfigured ? 'server' : !sysStatus.logged_in ? 'login' : 'ready'
+  const currentUserName = sysStatus.username || loginUser || sys.username
+  const sysTabLabel = sysStep === 'ready' ? '系统设置' : sysStep === 'login' ? '用户登录' : sysStep === 'server' ? '配置服务端' : '系统配置'
+  const navLabel = (id: Tab) => (id === 'system' ? sysTabLabel
+    : ({ agent: '被控端 Agent', visitor: '访问端 Visitor', transfer: '文件传输', logs: '实时日志' } as Record<string, string>)[id] || '')
 
   return (
     <div className="shell">
@@ -506,15 +656,17 @@ export default function App() {
           <div className="brand-title">TunnelFly</div><div className="brand-sub">Windows Desktop</div>
         </div></div>
         <nav className="nav">
-          {([['system', '系统配置 / 登录'], ['agent', '被控端 Agent'], ['visitor', '访问端 Visitor'], ['transfer', '文件传输'], ['logs', '实时日志']] as [Tab, string][])
-            .map(([id, label]) => (
-              <button key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>{label}</button>
+          {(['system', 'agent', 'visitor', 'transfer', 'logs'] as Tab[])
+            .map((id) => (
+              <button key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>{navLabel(id)}</button>
             ))}
         </nav>
         <div className="side-foot">
-          <div>服务端地址</div>
-          <div className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'pointer', color: '#cbd5e1' }}
-            onClick={() => setTab('system')} title={sys.server_address}>{sys.server_address}</div>
+          <div>{sysStatus.logged_in ? '当前用户' : '服务端地址'}</div>
+          <div className="mono side-foot-value" title={sysStatus.logged_in ? currentUserName : (sysConfigured ? sys.server_address : '未配置服务端地址')}
+            onClick={() => setTab('system')}>
+            {sysStatus.logged_in ? currentUserName : (sysConfigured ? sys.server_address : '未配置')}
+          </div>
           <div style={{ marginTop: 8 }}>关闭窗口最小化到托盘，后台隧道继续运行。</div>
           <div className="row" style={{ marginTop: 10 }}>
             <button className="btn sm" onClick={() => run(() => UpdateService.Check(), '已发起更新检查，请在更新窗口查看结果')}>检查更新</button>
@@ -525,11 +677,11 @@ export default function App() {
 
       <div className="main">
         <header className="topbar">
-          <h2>{{ system: '系统配置 / 登录', agent: '被控端 Agent', visitor: '访问端 Visitor', transfer: '文件传输', logs: '实时日志' }[tab]}</h2>
+          <h2>{navLabel(tab)}</h2>
           <div className="row">
             <span className={`status-pill link ${sysStatus.logged_in ? 'ok' : 'err'}`}
-              onClick={() => setTab('system')} title={sysStatus.error || '点击前往系统配置'}>
-              <span className="status-dot" />{sysStatus.logged_in ? `已登录 ${sysStatus.username}` : '未登录'}
+              onClick={() => setTab('system')} title={sysStatus.error || '点击前往系统设置'}>
+              <span className="status-dot" />{sysStatus.logged_in ? currentUserName : '未登录'}
             </span>
             <span className={`status-pill ${agentStatus.client_id ? 'ok' : agentStatus.error ? 'err' : ''}`}
               title={agentStatus.detail}>
@@ -543,33 +695,128 @@ export default function App() {
 
         <main className="content">
           {tab === 'system' && (
-            <div className="card">
-              <div className="card-head">
-                <div className="section-title"><h3>系统配置与登录</h3><Hint text="服务端地址全局生效，TLS 证书内嵌于客户端无需配置。被控端只需服务端地址与配对 Token 即可自动上线（主机ID 首次启动自动生成，无需登录账号）；用户登录用于访问端配对与管理会话，用户名和密码经 Windows DPAPI 加密保存在本机，启动后自动登录。" /></div>
-                <div className="row">
-                  <button className="btn primary" onClick={login}>保存并登录</button>
-                  {sysStatus.logged_in && <button className="btn danger" onClick={logout}>退出登录</button>}
+            sysStep === 'loading' ? (
+              <div className="card muted">正在读取本地配置...</div>
+            ) : sysStep === 'server' ? (
+              <div className="setup-wrap">
+                <SetupSteps current={0} />
+                <div className="card setup-card">
+                  <div className="setup-head">
+                    <h3>配置服务端地址</h3>
+                    <p className="muted">首次使用请先填写 TunnelFly 服务端地址。TLS 证书已内嵌于客户端，无需额外配置证书。</p>
+                  </div>
+                  <div className="field">
+                    <label>服务端地址（以 wss:// 开头）</label>
+                    <input className="mono setup-input" value={addrDraft} onChange={(e) => setAddrDraft(e.target.value)}
+                      placeholder="wss://server.example.com:8443" autoFocus
+                      onKeyDown={(e) => { if (e.key === 'Enter' && !savingAddr) saveServerAddress(addrDraft, '服务端地址已保存，请继续登录') }} />
+                  </div>
+                  <div className="row setup-actions">
+                    <button className="btn primary setup-submit" disabled={savingAddr}
+                      onClick={() => saveServerAddress(addrDraft, '服务端地址已保存，请继续登录')}>
+                      {savingAddr ? '保存中...' : '保存并继续'}
+                    </button>
+                    <span className="muted">保存后自动进入用户登录流程。</span>
+                  </div>
                 </div>
               </div>
-              <div className="field"><label>服务端地址（wss://，全局生效）</label>
-                <input value={sys.server_address} onChange={(e) => updateSys({ server_address: e.target.value })} placeholder="wss://server.example.com:8443" />
-              </div>
-              <div className="grid-2">
-                <div className="field compact"><label>用户名</label>
-                  <input value={loginUser} onChange={(e) => setLoginUser(e.target.value)} placeholder="admin" />
+            ) : sysStep === 'login' ? (
+              <div className="setup-wrap">
+                <SetupSteps current={1} />
+                <div className="card setup-card">
+                  <div className="setup-head">
+                    <h3>登录用户账号</h3>
+                    <p className="muted">使用服务端上的用户账号登录，登录成功后即可使用访问端与文件传输功能。</p>
+                  </div>
+                  <div className="server-chip">
+                    <span className="server-chip-label">服务端</span>
+                    {editingAddr ? (
+                      <>
+                        <input className="mono" value={addrDraft} onChange={(e) => setAddrDraft(e.target.value)}
+                          placeholder="wss://server.example.com:8443" autoFocus />
+                        <button className="btn sm primary" disabled={savingAddr}
+                          onClick={async () => { if (await saveServerAddress(addrDraft, '服务端地址已更新')) setEditingAddr(false) }}>
+                          {savingAddr ? '保存中...' : '保存'}
+                        </button>
+                        <button className="btn sm" onClick={() => setEditingAddr(false)} disabled={savingAddr}>取消</button>
+                      </>
+                    ) : (
+                      <>
+                        <span className="mono server-chip-addr" title={sys.server_address}>{sys.server_address}</span>
+                        <button className="btn sm" onClick={() => { setAddrDraft(sys.server_address); setEditingAddr(true) }}>修改</button>
+                      </>
+                    )}
+                  </div>
+                  <div className="field">
+                    <label>用户名</label>
+                    <input value={loginUser} onChange={(e) => setLoginUser(e.target.value)} placeholder="admin" autoFocus />
+                  </div>
+                  <div className="field">
+                    <label>密码</label>
+                    <input type="password" value={loginPass} onChange={(e) => setLoginPass(e.target.value)}
+                      placeholder="输入密码"
+                      onKeyDown={(e) => { if (e.key === 'Enter' && !loggingIn) login() }} />
+                  </div>
+                  {sysStatus.error && <div className="alert err" style={{ marginBottom: 10 }}>{sysStatus.error}</div>}
+                  <div className="row setup-actions">
+                    <button className="btn primary setup-submit" onClick={login} disabled={loggingIn}>
+                      {loggingIn ? '登录中...' : '登录'}
+                    </button>
+                    <span className="muted">用户名和密码经 Windows DPAPI 加密保存在本机，下次启动可自动登录。</span>
+                  </div>
                 </div>
-                <div className="field compact"><label>密码</label>
-                  <input type="password" value={loginPass} onChange={(e) => setLoginPass(e.target.value)} placeholder="输入密码" />
+              </div>
+            ) : (
+              <div className="account-wrap">
+                <div className="card account-card">
+                  <div className="account-avatar">{(currentUserName || '?').slice(0, 1).toUpperCase()}</div>
+                  <div className="account-meta">
+                    <div className="account-label">当前用户</div>
+                    <div className="account-name">{currentUserName}</div>
+                  </div>
+                  {sysStatus.role && <span className="status-pill">{sysStatus.role}</span>}
+                </div>
+                <div className="card settings-card">
+                  <div className="card-head">
+                    <div className="section-title"><h3>设置</h3><Hint text="修改服务端地址后当前登录会话会失效，需要重新登录；退出登录会清除本机保存的登录密码，下次启动需要重新输入密码。" /></div>
+                  </div>
+                  <div className="setting-row">
+                    <div className="setting-info">
+                      <div className="setting-title">服务端地址</div>
+                      {editingAddr ? (
+                        <div className="row" style={{ marginTop: 6 }}>
+                          <input className="mono" style={{ flex: 1, minWidth: 220 }} value={addrDraft}
+                            onChange={(e) => setAddrDraft(e.target.value)} placeholder="wss://server.example.com:8443" autoFocus
+                            onKeyDown={(e) => { if (e.key === 'Enter' && !savingAddr) saveServerAddress(addrDraft, '服务端地址已更新，请重新登录').then((ok) => { if (ok) setEditingAddr(false) }) }} />
+                          <button className="btn sm primary" disabled={savingAddr}
+                            onClick={async () => { if (await saveServerAddress(addrDraft, '服务端地址已更新，请重新登录')) setEditingAddr(false) }}>
+                            {savingAddr ? '保存中...' : '保存'}
+                          </button>
+                          <button className="btn sm" onClick={() => setEditingAddr(false)} disabled={savingAddr}>取消</button>
+                        </div>
+                      ) : (
+                        <div className="mono muted setting-value">{sys.server_address}</div>
+                      )}
+                    </div>
+                    {!editingAddr && <button className="btn sm" onClick={() => { setAddrDraft(sys.server_address); setEditingAddr(true) }}>修改</button>}
+                  </div>
+                  <div className="setting-row">
+                    <div className="setting-info">
+                      <div className="setting-title">退出登录</div>
+                      <div className="muted setting-value">退出当前账号并返回登录页面</div>
+                    </div>
+                    <button className="btn danger" onClick={logout}>退出登录</button>
+                  </div>
+                  {sysStatus.error && <div className="alert err" style={{ marginBottom: 0, marginTop: 10 }}>{sysStatus.error}</div>}
                 </div>
               </div>
-              {sysStatus.error && <div className="alert err" style={{ marginBottom: 0, marginTop: 6 }}>{sysStatus.error}</div>}
-            </div>
+            )
           )}
 
           {tab === 'agent' && (
             <>
               {!sys.server_address?.trim() && <div className="alert err">
-                尚未配置服务端地址：被控端只需服务端地址即可自动上线，无需用户登录。请先在「系统配置 / 登录」页填写服务端地址。
+                尚未配置服务端地址：被控端只需服务端地址即可启动，无需用户登录。请先在「系统配置 / 登录」页填写服务端地址。
                 <button className="btn sm" style={{ marginLeft: 10 }} onClick={() => setTab('system')}>前往系统配置</button>
               </div>}
               {agentStatus.error && <div className="alert err">{agentStatus.detail}</div>}
@@ -651,10 +898,11 @@ export default function App() {
 
               <div className="card">
                 <div className="card-head">
-                  <div className="section-title"><h3>目标被控端</h3><Hint text="输入被控端自动生成并上报的主机ID 与配置的配对 Token（管理端「客户端」页也可查看），任意已登录用户均可连接该被控端；同一时刻只能连接一个被控端，切换目标时会自动断开旧连接并清理其分流路由。" /></div>
+                  <div className="section-title"><h3>目标被控端</h3><Hint text="输入被控端自动生成并上报的主机ID 与配置的配对 Token（管理端「客户端」页也可查看），任意已登录用户均可连接该被控端；同一时刻只能连接一个被控端，切换目标时会自动断开旧连接并清理其分流路由。列表默认只读展示，点击某行的「编辑」即可修改该行配置。" /></div>
                   <div className="row">
-                    <button className="btn sm primary" onClick={addTarget}>+ 添加被控端</button>
-                    <button className="btn sm" onClick={() => saveTargets(new VisitorTargets(targets), '目标被控端列表已保存')}>保存列表</button>
+                    {editingTargetId && <span className="status-pill warn"><span className="status-dot" />正在编辑，保存后生效</span>}
+                    <button className="btn sm primary" onClick={addTarget}
+                      disabled={switching || savingTarget || !!editingTargetId}>+ 添加被控端</button>
                   </div>
                 </div>
                 <div className="table-wrap">
@@ -666,29 +914,61 @@ export default function App() {
                         const active = connectedTargetId === t.id
                         const reconnecting = runningTargetId === t.id && !active
                         const incomplete = !t.host_id?.trim() || !t.token?.trim()
-                        const revealed = !!revealedTokens[t.id]
+                        const editing = editingTargetId === t.id && targetDraft !== null
+                        const busy = switching || savingTarget
+                        if (editing && targetDraft) {
+                          const draftIncomplete = !targetDraft.host_id.trim() || !targetDraft.token.trim()
+                          return (
+                            <tr key={t.id} className="editing-row">
+                              <td><input value={targetDraft.name} onChange={(e) => patchDraft({ name: e.target.value })}
+                                placeholder="例如：办公室主机" /></td>
+                              <td><input className="mono" value={targetDraft.host_id}
+                                onChange={(e) => patchDraft({ host_id: e.target.value })}
+                                placeholder="HOST-XXXX-XXXX-XXXX-XXXX" /></td>
+                              <td>
+                                <div className="token-cell">
+                                  <input className="mono" type={revealedDraftToken ? 'text' : 'password'}
+                                    value={targetDraft.token}
+                                    onChange={(e) => patchDraft({ token: e.target.value })}
+                                    placeholder="被控端上报的配对 token"
+                                    onKeyDown={(e) => { if (e.key === 'Enter' && !savingTarget) saveEditTarget() }} />
+                                  <button type="button" className="icon-btn" title={revealedDraftToken ? '隐藏 token' : '显示明文 token'}
+                                    aria-label={revealedDraftToken ? '隐藏 token' : '显示明文 token'} aria-pressed={revealedDraftToken}
+                                    onClick={() => setRevealedDraftToken((v) => !v)}>
+                                    {revealedDraftToken ? <EyeOffIcon /> : <EyeIcon />}
+                                  </button>
+                                </div>
+                              </td>
+                              <td><span className={`status-pill ${draftIncomplete ? 'err' : active ? 'ok' : reconnecting ? 'warn' : ''}`}>
+                                {draftIncomplete ? '待填写主机ID/Token' : active ? '当前连接' : reconnecting ? '被控端离线 / 重连中' : '未连接'}
+                              </span></td>
+                              <td><div className="row">
+                                <button className="btn sm primary" onClick={saveEditTarget} disabled={savingTarget}>
+                                  {savingTarget ? '保存中...' : '保存'}
+                                </button>
+                                <button className="btn sm" onClick={cancelEditTarget} disabled={savingTarget}>取消</button>
+                              </div></td>
+                            </tr>
+                          )
+                        }
                         return (
                           <tr key={t.id} className={(active || reconnecting || selected) ? 'selected-row' : ''}>
-                            <td><input value={t.name} onChange={(e) => patchTarget(t.id, { name: e.target.value })} placeholder="例如：办公室主机" /></td>
-                            <td><input className="mono" value={t.host_id || ''} onChange={(e) => patchTarget(t.id, { host_id: e.target.value })} placeholder="HOST-XXXX-XXXX-XXXX-XXXX" /></td>
-                            <td>
-                              <div className="token-cell">
-                                <input className="mono" type={revealed ? 'text' : 'password'} value={t.token}
-                                  onChange={(e) => patchTarget(t.id, { token: e.target.value })}
-                                  placeholder="被控端上报的配对 token" />
-                                <button type="button" className="icon-btn" title={revealed ? '隐藏 token' : '显示明文 token'}
-                                  aria-label={revealed ? '隐藏 token' : '显示明文 token'} aria-pressed={revealed}
-                                  onClick={() => setRevealedTokens((m) => ({ ...m, [t.id]: !m[t.id] }))}>
-                                  {revealed ? <EyeOffIcon /> : <EyeIcon />}
-                                </button>
-                              </div>
+                            <td><span className={t.name ? 'target-name' : 'muted'}>{t.name || '未命名'}</span></td>
+                            <td className="mono">{t.host_id || <span className="muted">未填写</span>}</td>
+                            <td className="mono">
+                              {t.token
+                                ? <span className="token-mask" title="已配置配对 Token，点击「编辑」查看或修改">••••••••••••</span>
+                                : <span className="muted">未配置</span>}
                             </td>
                             <td><span className={`status-pill ${incomplete ? 'err' : active ? 'ok' : reconnecting ? 'warn' : ''}`}>{incomplete ? '待填写主机ID/Token' : active ? '当前连接' : reconnecting ? '被控端离线 / 重连中' : '未连接'}</span></td>
                             <td><div className="row">
                               {runningTargetId === t.id
-                                ? <button className="btn sm danger" onClick={() => disconnect()} disabled={switching}>断开连接</button>
-                                : <button className="btn sm primary" onClick={() => connectTarget(t.id)} disabled={switching || incomplete} title={incomplete ? '请先填写主机ID与配对 token' : ''}>连接</button>}
-                              <button className="btn sm danger" onClick={() => removeTarget(t.id)} disabled={switching}>删除</button>
+                                ? <button className="btn sm danger" onClick={() => disconnect()} disabled={busy || !!editingTargetId}>断开连接</button>
+                                : <button className="btn sm primary" onClick={() => connectTarget(t.id)}
+                                  disabled={busy || !!editingTargetId || incomplete}
+                                  title={!sysStatus.logged_in ? '请先登录用户账号' : incomplete ? '请先填写主机ID与配对 token' : ''}>连接</button>}
+                              <button className="btn sm" onClick={() => startEditTarget(t)} disabled={busy || !!editingTargetId}>编辑</button>
+                              <button className="btn sm danger" onClick={() => removeTarget(t.id)} disabled={busy || !!editingTargetId}>删除</button>
                             </div></td>
                           </tr>
                         )

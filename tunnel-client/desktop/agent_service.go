@@ -130,34 +130,25 @@ func (s *AgentService) Start(end ControlledEnd) error {
 	return s.start(end)
 }
 
-// AutoStart brings the controlled end online on app launch when a saved
-// configuration exists. The agent does not require any user login.
-func (s *AgentService) AutoStart() {
+// Restart stops the current agent (if any) and starts it again with the latest
+// server address / configuration. The agent is never started automatically:
+// it only restarts here when the user had already started it in this session.
+func (s *AgentService) Restart() {
+	s.mu.Lock()
+	running := s.agent != nil
+	s.mu.Unlock()
+	if !running {
+		return
+	}
 	go func() {
+		s.Stop()
 		if s.sys == nil {
 			return
 		}
-		snap := s.sys.snapshot()
-		if !snap.configured || strings.TrimSpace(snap.sys.ServerAddress) == "" {
-			return
-		}
-		s.mu.Lock()
-		running := s.agent != nil
-		s.mu.Unlock()
-		if running {
-			return
-		}
 		if err := s.start(s.sys.GetEnd()); err != nil {
-			s.emit("[Agent] 自动上线失败: " + err.Error())
+			s.emit("[Agent] 重启失败: " + err.Error())
 		}
 	}()
-}
-
-// Restart stops the current agent (if any) and starts it again with the latest
-// server address / configuration.
-func (s *AgentService) Restart() {
-	s.Stop()
-	s.AutoStart()
 }
 
 func (s *AgentService) start(end ControlledEnd) error {

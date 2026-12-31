@@ -66,7 +66,7 @@ func configPath() (string, error) {
 }
 
 // configFileExists reports whether a persisted config.json exists. It is used
-// to decide whether the controlled end should auto-start on app launch.
+// by SystemService.Load to report whether the client has been configured.
 func configFileExists() bool {
 	p, err := configPath()
 	if err != nil {

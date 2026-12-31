@@ -19,10 +19,11 @@ type SystemConfig struct {
 
 // SystemStatus is the runtime login state (never persisted).
 type SystemStatus struct {
-	LoggedIn bool   `json:"logged_in"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
-	Error    string `json:"error,omitempty"`
+	LoggedIn   bool   `json:"logged_in"`
+	Configured bool   `json:"configured"`
+	Username   string `json:"username"`
+	Role       string `json:"role"`
+	Error      string `json:"error,omitempty"`
 }
 
 // LoginResult is returned by SystemService.Login.
