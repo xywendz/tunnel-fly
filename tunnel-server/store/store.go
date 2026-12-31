@@ -85,7 +85,8 @@ CREATE TABLE IF NOT EXISTS clients (
   status TEXT NOT NULL DEFAULT 'offline', last_seen TIMESTAMP, last_ip TEXT,
   created_at TIMESTAMP NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_clients_host_id ON clients(host_id) WHERE host_id IS NOT NULL;
+-- NOTE: idx_clients_host_id is created in migrateSchema() AFTER host_id is
+-- added to legacy clients tables; creating it here would fail on old DBs.
 
 CREATE TABLE IF NOT EXISTS services (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
