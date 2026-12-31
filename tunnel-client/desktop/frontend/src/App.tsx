@@ -71,6 +71,17 @@ function EyeOffIcon() {
   )
 }
 
+// Document icon used by the file-transfer page.
+function FileIcon({ size = 20 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+      <path d="M14 2v6h6" />
+    </svg>
+  )
+}
+
 // Compact "?" explanation: shows on hover, can be pinned by clicking.
 function Hint({ text }: { text: string }) {
   const [hover, setHover] = useState(false)
@@ -809,79 +820,143 @@ export default function App() {
                 <button className="btn sm" style={{ marginLeft: 10 }} onClick={() => setTab('visitor')}>前往访问端</button>
               </div>}
 
-              <div className="card">
-                <div className="card-head">
-                  <div className="section-title"><h3>发送文件到被控端</h3><Hint text="选择本机单个文件后点击「传输」，文件会经现有加密隧道发送到当前连接的目标被控端，并保存到被控端的文件接收目录；同名文件不会覆盖，自动追加 (1)、(2) 等序号。" /></div>
-                  <span className={`status-pill ${connectedTargetId ? 'ok' : ''}`}>
-                    <span className="status-dot" />{connectedTargetId ? `目标：${selectedTarget?.name || '已连接被控端'}` : '未连接被控端'}
-                  </span>
-                </div>
-                <div className="transfer-pick">
-                  <button className="btn primary" onClick={selectFile} disabled={transferActive || transferBusy}>选择文件</button>
-                  {pickedFile ? (
-                    <div className="picked-file">
-                      <div className="picked-name" title={pickedFile.path}>{pickedFile.name}</div>
-                      <div className="mono muted picked-path" title={pickedFile.path}>{pickedFile.path}</div>
-                    </div>
-                  ) : <div className="muted">尚未选择文件</div>}
-                  {pickedFile && <span className="mono muted">{formatBytes(pickedFile.size)}</span>}
-                </div>
-                <div className="row" style={{ marginTop: 12 }}>
-                  <button className="btn primary" onClick={startTransfer}
-                    disabled={!pickedFile || !connectedTargetId || transferActive || transferBusy || switching}>
-                    {transferBusy && !transferActive ? '正在启动...' : transferActive ? '传输中...' : '传输'}
-                  </button>
-                  {transferActive && (
-                    <button className="btn danger" onClick={cancelTransfer} disabled={cancellingTransfer}>
-                      {cancellingTransfer ? '正在取消...' : '取消传输'}
-                    </button>
-                  )}
-                  <span className="muted">同一时刻仅支持 1 个传输任务，文件内容会做 SHA-256 完整性校验。</span>
-                </div>
-
-                {transfer && (
-                  <div className="transfer-panel">
-                    <div className="row" style={{ justifyContent: 'space-between' }}>
-                      <strong>{transfer.file_name}</strong>
-                      <span className={`status-pill ${transfer.state === 'completed' ? 'ok' : transfer.state === 'failed' ? 'err' : transfer.state === 'running' ? 'warn' : ''}`}>
-                        <span className="status-dot" />{transferStateLabel(transfer.state)}
+              <div className="transfer-layout">
+                <div className="transfer-main">
+                  <div className="card transfer-card">
+                    <div className="card-head">
+                      <div className="section-title"><h3>发送文件到被控端</h3><Hint text="选择本机单个文件后点击「传输」，文件会经现有加密隧道发送到当前连接的目标被控端，并保存到被控端的文件接收目录；同名文件不会覆盖，自动追加 (1)、(2) 等序号。" /></div>
+                      <span className={`status-pill ${connectedTargetId ? 'ok' : ''}`}>
+                        <span className="status-dot" />{connectedTargetId ? '隧道已就绪' : '未连接被控端'}
                       </span>
                     </div>
-                    <div className="progress-track">
-                      <div className={`progress-fill ${transfer.state}`} style={{ width: `${transferPercent}%` }} />
+
+                    <div className={`transfer-drop ${pickedFile ? 'has-file' : ''}`}>
+                      <div className="transfer-drop-icon"><FileIcon size={22} /></div>
+                      {pickedFile ? (
+                        <div className="transfer-drop-meta">
+                          <div className="picked-name" title={pickedFile.path}>{pickedFile.name}</div>
+                          <div className="picked-path mono muted" title={pickedFile.path}>{pickedFile.path}</div>
+                        </div>
+                      ) : (
+                        <div className="transfer-drop-meta">
+                          <div className="transfer-drop-title">尚未选择文件</div>
+                          <div className="muted">选择一个本机文件，经加密隧道发送到当前目标被控端</div>
+                        </div>
+                      )}
+                      {pickedFile && <span className="transfer-size mono">{formatBytes(pickedFile.size)}</span>}
+                      <button className="btn" onClick={selectFile} disabled={transferActive || transferBusy}>
+                        {pickedFile ? '重新选择' : '选择文件'}
+                      </button>
                     </div>
-                    <div className="row mono muted" style={{ justifyContent: 'space-between' }}>
-                      <span>{formatBytes(transfer.bytes_sent)} / {formatBytes(transfer.file_size)}</span>
-                      <span>{transferPercent.toFixed(1)}%</span>
+
+                    <div className="transfer-dest">
+                      <div className="transfer-dest-item">
+                        <span className="transfer-dest-label">目标被控端</span>
+                        <span className="transfer-dest-value">
+                          {connectedTargetId ? (
+                            <>
+                              <span className="transfer-dest-name">{selectedTarget?.name || '已连接被控端'}</span>
+                              {selectedTarget?.host_id && <span className="mono muted">{selectedTarget.host_id}</span>}
+                            </>
+                          ) : <span className="muted">未连接（请先前往访问端连接目标）</span>}
+                        </span>
+                      </div>
+                      <div className="transfer-dest-item">
+                        <span className="transfer-dest-label">接收位置</span>
+                        <span className="transfer-dest-value muted">被控端文件接收目录（同名自动编号，不覆盖）</span>
+                      </div>
                     </div>
-                    {transfer.state === 'completed' && transfer.saved_path && (
-                      <div className="alert info" style={{ marginTop: 2, marginBottom: 0 }}>
-                        <div>已保存到被控端：<span className="mono">{transfer.saved_path}</span></div>
-                        {transfer.sha256 && <div className="mono" style={{ marginTop: 4 }}>SHA-256：{transfer.sha256}</div>}
+
+                    <div className="transfer-actionbar">
+                      <div className="transfer-note muted">同一时刻仅支持 1 个传输任务，文件内容会做 SHA-256 完整性校验。</div>
+                      <div className="row">
+                        {transferActive && (
+                          <button className="btn danger" onClick={cancelTransfer} disabled={cancellingTransfer}>
+                            {cancellingTransfer ? '正在取消...' : '取消传输'}
+                          </button>
+                        )}
+                        <button className="btn primary transfer-submit" onClick={startTransfer}
+                          disabled={!pickedFile || !connectedTargetId || transferActive || transferBusy || switching}>
+                          {transferBusy && !transferActive ? '正在启动...' : transferActive ? '传输中...' : '开始传输'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {transfer && (
+                      <div className={`transfer-panel state-${transfer.state}`}>
+                        <div className="transfer-panel-head">
+                          <div className="transfer-panel-title">
+                            <span className="transfer-panel-icon"><FileIcon size={18} /></span>
+                            <div className="transfer-panel-meta">
+                              <div className="picked-name" title={transfer.file_name}>{transfer.file_name}</div>
+                              <div className="mono muted">{formatBytes(transfer.file_size)}</div>
+                            </div>
+                          </div>
+                          <span className={`status-pill ${transfer.state === 'completed' ? 'ok' : transfer.state === 'failed' ? 'err' : transfer.state === 'running' ? 'warn' : ''}`}>
+                            <span className="status-dot" />{transferStateLabel(transfer.state)}
+                          </span>
+                        </div>
+
+                        <div className="transfer-progress-row">
+                          <div className="progress-track">
+                            <div className={`progress-fill ${transfer.state}`} style={{ width: `${transferPercent}%` }} />
+                          </div>
+                          <span className="transfer-percent">{transferPercent.toFixed(1)}%</span>
+                        </div>
+                        <div className="transfer-progress-meta mono muted">
+                          <span>已发送 {formatBytes(transfer.bytes_sent)} / {formatBytes(transfer.file_size)}</span>
+                          <span>剩余 {formatBytes(Math.max(0, transfer.file_size - transfer.bytes_sent))}</span>
+                        </div>
+
+                        {transfer.state === 'completed' && transfer.saved_path && (
+                          <div className="transfer-result ok">
+                            <div><span className="label">已保存到被控端：</span></div>
+                            <div className="mono transfer-saved-path">{transfer.saved_path}</div>
+                            {transfer.sha256 && <div className="mono transfer-sha">SHA-256：{transfer.sha256}</div>}
+                          </div>
+                        )}
+                        {transfer.state === 'failed' && (
+                          <div className="transfer-result err">{transfer.message || '文件传输失败'}</div>
+                        )}
+                        {transfer.state === 'cancelled' && (
+                          <div className="transfer-result info">{transfer.message || '已取消传输'}</div>
+                        )}
+                        {transfer.state === 'running' && (
+                          <div className="muted transfer-running-tip">文件正在经加密隧道发送到被控端，请保持访问端连接，不要关闭程序或断开当前目标。</div>
+                        )}
                       </div>
                     )}
-                    {transfer.state === 'failed' && (
-                      <div className="alert err" style={{ marginTop: 2, marginBottom: 0 }}>{transfer.message || '文件传输失败'}</div>
-                    )}
-                    {transfer.state === 'cancelled' && (
-                      <div className="alert info" style={{ marginTop: 2, marginBottom: 0 }}>{transfer.message || '已取消传输'}</div>
-                    )}
-                    {transfer.state === 'running' && (
-                      <div className="muted">文件正在经加密隧道发送到被控端，请保持访问端连接，不要关闭程序或断开当前目标。</div>
-                    )}
                   </div>
-                )}
-              </div>
+                </div>
 
-              <div className="card">
-                <div className="card-head">
-                  <div className="section-title"><h3>传输说明</h3></div>
-                </div>
-                <div className="muted" style={{ lineHeight: 1.8 }}>
-                  <div>1. 文件由访问端经服务端转发到当前连接的目标被控端，不经过服务端磁盘，也不需要被控端开放入站端口。</div>
-                  <div>2. 被控端把文件保存到其「文件接收目录」（在「被控端 Agent」页配置，默认是用户下载目录下的 TunnelFly 文件夹）。</div>
-                  <div>3. 传输过程中取消或隧道断开时，被控端会删除临时文件，不会留下半截文件；重名文件自动追加序号，不覆盖已有文件。</div>
-                </div>
+                <aside className="transfer-side">
+                  <div className="card transfer-check">
+                    <div className="section-title"><h3>传输准备</h3></div>
+                    <div className="check-list">
+                      <div className={`check-item ${sysStatus.logged_in ? 'ok' : ''}`}>
+                        <span className="check-dot" /><span>用户账号</span>
+                        <span className="check-val">{sysStatus.logged_in ? `已登录 ${sysStatus.username}` : '未登录'}</span>
+                      </div>
+                      <div className={`check-item ${connectedTargetId ? 'ok' : ''}`}>
+                        <span className="check-dot" /><span>目标被控端</span>
+                        <span className="check-val">{connectedTargetId ? (selectedTarget?.name || '已连接') : '未连接'}</span>
+                      </div>
+                      <div className={`check-item ${pickedFile ? 'ok' : ''}`}>
+                        <span className="check-dot" /><span>待传文件</span>
+                        <span className="check-val mono">{pickedFile ? formatBytes(pickedFile.size) : '未选择'}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="card transfer-tips-card">
+                    <div className="section-title"><h3>传输说明</h3></div>
+                    <ol className="transfer-tips">
+                      <li>文件由访问端经服务端转发到当前连接的目标被控端，不经过服务端磁盘，也不需要被控端开放入站端口。</li>
+                      <li>被控端把文件保存到其「文件接收目录」（在「被控端 Agent」页配置，默认是用户下载目录下的 TunnelFly 文件夹）。</li>
+                      <li>传输过程中取消或隧道断开时，被控端会删除临时文件，不会留下半截文件；重名文件自动追加序号，不覆盖已有文件。</li>
+                    </ol>
+                  </div>
+                </aside>
               </div>
             </>
           )}

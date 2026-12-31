@@ -10,17 +10,21 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
+	"tunnel-client/desktop/internal/selfupdate"
 	"tunnel-client/internal/ipc"
 )
 
 // VisitorService controls the privileged LocalSystem visitor service over the
 // local named pipe. The GUI itself never requires administrator privileges.
 type VisitorService struct {
-	sys      *SystemService
-	app      *application.App
-	mu       sync.Mutex
-	logSeq   uint64
-	lastErr  string
+	sys          *SystemService
+	app          *application.App
+	mu           sync.Mutex
+	logSeq       uint64
+	lastErr      string
+	upgrading    bool
+	upgradeTried string
+	readyLogged  bool
 }
 
 func (s *VisitorService) setSystem(sys *SystemService) { s.sys = sys }
@@ -135,16 +139,82 @@ func serviceVersionCompatible(st *ipc.Status) (bool, string) {
 	return true, ""
 }
 
+// serviceBuildMatches reports whether the running privileged service was
+// built from the same version as this GUI. A stale service binary has none of
+// the newer log streaming / diagnostics code even when its auth protocol is
+// compatible, so the real-time log tab would stay empty.
+func serviceBuildMatches(st *ipc.Status) bool {
+	return st != nil && st.Version == selfupdate.Version
+}
+
+func versionLabel(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return "未知"
+	}
+	return v
+}
+
+// maybeAutoUpgrade re-registers and restarts the privileged service from the
+// GUI's directory when it is running a stale binary. One attempt is made per
+// (running, client) version pair so a declined UAC prompt does not loop.
+func (s *VisitorService) maybeAutoUpgrade(runningVersion string) {
+	key := selfupdate.Version + "|" + runningVersion
+	s.mu.Lock()
+	if s.upgrading || s.upgradeTried == key {
+		s.mu.Unlock()
+		return
+	}
+	s.upgrading = true
+	s.upgradeTried = key
+	s.mu.Unlock()
+	s.log(fmt.Sprintf("检测到特权服务版本不一致（运行中 %s，当前客户端 %s），正在自动更新特权服务，请在 UAC 弹窗中确认",
+		versionLabel(runningVersion), versionLabel(selfupdate.Version)))
+	go func() {
+		err := s.InstallService()
+		s.mu.Lock()
+		s.upgrading = false
+		// The restarted service starts a fresh LogSink sequence; replay from 0
+		// so its startup logs are not lost to a stale cursor.
+		s.logSeq = 0
+		s.mu.Unlock()
+		if err != nil {
+			s.log("自动更新特权服务失败: " + err.Error() + "；请点击「一键安装服务」手动更新后重试")
+			return
+		}
+		s.mu.Lock()
+		s.lastErr = ""
+		s.mu.Unlock()
+		s.log("特权服务已更新并就绪，正在重新拉取日志")
+	}()
+}
+
 func (s *VisitorService) GetStatus() ServiceResult {
 	res := s.call(ipc.Request{Action: "status"})
 	if res.OK {
 		s.mu.Lock()
 		s.lastErr = ""
 		s.mu.Unlock()
+		if res.Status != nil && !s.readyLogged {
+			s.readyLogged = true
+			s.log(fmt.Sprintf("特权服务已就绪（版本 %s，认证协议 v%d）",
+				versionLabel(res.Status.Version), res.Status.AuthVersion))
+		}
 		if ok, msg := serviceVersionCompatible(res.Status); !ok {
 			res.OK = false
 			res.Message = msg
 			s.logErrorOnce("特权服务检查", msg)
+			runVer := ""
+			if res.Status != nil {
+				runVer = res.Status.Version
+			}
+			s.maybeAutoUpgrade(runVer)
+		} else if !serviceBuildMatches(res.Status) {
+			runVer := res.Status.Version
+			res.OK = false
+			res.Message = fmt.Sprintf("特权服务版本较旧（运行中 %s，当前客户端 %s），缺少最新的连接诊断日志；正在自动更新特权服务，请在 UAC 弹窗中确认（如已取消请点击「一键安装服务」）",
+				versionLabel(runVer), versionLabel(selfupdate.Version))
+			s.logErrorOnce("特权服务版本检查", res.Message)
+			s.maybeAutoUpgrade(runVer)
 		}
 	} else {
 		s.logErrorOnce("IPC 状态查询", res.Message)
@@ -198,6 +268,15 @@ func (s *VisitorService) StartTarget(targetID string) ServiceResult {
 	}
 	if ok, msg := serviceVersionCompatible(status.Status); !ok {
 		s.logErrorOnce("连接被控端", msg)
+		s.maybeAutoUpgrade(status.Status.Version)
+		return ServiceResult{OK: false, Message: msg, Logs: status.Logs}
+	}
+	if !serviceBuildMatches(status.Status) {
+		runVer := status.Status.Version
+		msg := fmt.Sprintf("特权服务版本较旧（运行中 %s，当前客户端 %s），无法记录本次连接诊断日志；正在自动更新特权服务，请在 UAC 弹窗中确认后重试",
+			versionLabel(runVer), versionLabel(selfupdate.Version))
+		s.logErrorOnce("连接被控端", msg)
+		s.maybeAutoUpgrade(runVer)
 		return ServiceResult{OK: false, Message: msg, Logs: status.Logs}
 	}
 	vc := snap.visitor

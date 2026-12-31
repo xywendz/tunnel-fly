@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"tunnel-client/internal/logging"
 	"tunnel-client/internal/visitor"
 )
 
@@ -26,6 +27,13 @@ func main() {
 		slog.Error("load config failed", "err", err)
 		os.Exit(1)
 	}
+	closer, logErr := logging.Setup(cfg.Logging.Level, cfg.Logging.File)
+	if closer != nil {
+		defer closer.Close()
+	}
+	if logErr != nil {
+		slog.Warn("文件日志初始化失败，已回退为仅输出到 stderr", "level", cfg.Logging.Level, "file", cfg.Logging.File, "err", logErr)
+	}
 	e, err := visitor.New(cfg)
 	if err != nil {
 		slog.Error("init visitor failed", "err", err)
@@ -35,7 +43,8 @@ func main() {
 		slog.Error("start visitor failed", "err", err)
 		os.Exit(1)
 	}
-	slog.Info("visitor started", "server", cfg.Server.Address, "mode", cfg.Mode)
+	slog.Info("visitor started", "server", cfg.Server.Address, "mode", cfg.Mode,
+		"log_level", cfg.Logging.Level, "log_file", cfg.Logging.File)
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
 	<-ch

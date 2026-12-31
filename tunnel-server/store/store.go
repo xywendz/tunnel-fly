@@ -675,9 +675,39 @@ func (s *Store) SetClientStatus(id int64, online bool) error {
 	return err
 }
 
+// DeleteClient removes a controlled-end client together with every row that
+// references it (services, split routes and their token ACLs, visitor/stream
+// sessions, and the agent token issued for that client). The schema uses
+// foreign keys without ON DELETE CASCADE, so dependents must be removed first
+// inside one transaction or SQLite rejects the delete with
+// "FOREIGN KEY constraint failed".
 func (s *Store) DeleteClient(id int64) error {
-	_, err := s.db.Exec(`DELETE FROM clients WHERE id=?`, id)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// token_route_acl references both client_routes and tokens.
+	if _, err := tx.Exec(`DELETE FROM token_route_acl
+		WHERE client_route_id IN (SELECT id FROM client_routes WHERE client_id=?)
+		   OR token_id IN (SELECT id FROM tokens WHERE client_id=?)`, id, id); err != nil {
+		return err
+	}
+	for _, q := range []string{
+		`DELETE FROM client_routes WHERE client_id=?`,
+		`DELETE FROM services WHERE client_id=?`,
+		`DELETE FROM visitor_sessions WHERE client_id=?`,
+		`DELETE FROM sessions WHERE client_id=?`,
+		`DELETE FROM clients WHERE id=?`,
+		// tokens are deleted after clients: clients.token_id references tokens(id).
+		`DELETE FROM token_grants WHERE token_id IN (SELECT id FROM tokens WHERE client_id=?)`,
+		`DELETE FROM tokens WHERE client_id=?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ---- Services / Routes ----
@@ -779,10 +809,47 @@ func (s *Store) ReplaceRoutes(clientID int64, routes []Route) ([]Route, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
+	// Route IDs are regenerated on every agent registration, but token ACLs
+	// reference client_routes(id). Snapshot ACLs by route name and drop them
+	// before deleting routes (otherwise SQLite fails on the foreign key), then
+	// re-attach them to the re-created route rows with the same name.
+	type routeACL struct {
+		tokenID int64
+		name    string
+		policy  string
+		ports   sql.NullString
+	}
+	var savedACLs []routeACL
+	rows, err := tx.Query(`SELECT a.token_id, r.name, a.port_policy, a.ports
+		FROM token_route_acl a JOIN client_routes r ON r.id = a.client_route_id
+		WHERE r.client_id=?`, clientID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var a routeACL
+		if err := rows.Scan(&a.tokenID, &a.name, &a.policy, &a.ports); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		savedACLs = append(savedACLs, a)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM token_route_acl
+		WHERE client_route_id IN (SELECT id FROM client_routes WHERE client_id=?)`, clientID); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(`DELETE FROM client_routes WHERE client_id=?`, clientID); err != nil {
 		return nil, err
 	}
 	now := time.Now().UTC()
+	newIDs := make(map[string]uint32, len(routes))
 	for i := range routes {
 		routes[i].ClientID = clientID
 		res, err := tx.Exec(`INSERT INTO client_routes(client_id,name,cidr,port_policy,ports,enabled,created_at)
@@ -793,6 +860,17 @@ func (s *Store) ReplaceRoutes(clientID int64, routes []Route) ([]Route, error) {
 		}
 		id, _ := res.LastInsertId()
 		routes[i].ID = uint32(id)
+		newIDs[routes[i].Name] = routes[i].ID
+	}
+	for _, a := range savedACLs {
+		id, ok := newIDs[a.name]
+		if !ok {
+			continue // route no longer declared by the agent
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO token_route_acl(token_id,client_route_id,port_policy,ports)
+			VALUES(?,?,?,?)`, a.tokenID, id, a.policy, a.ports); err != nil {
+			return nil, err
+		}
 	}
 	return routes, tx.Commit()
 }

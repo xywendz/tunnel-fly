@@ -25,7 +25,7 @@ Windows 桌面端（`desktop/`）分为五个功能页：
 - **被控端 Agent**：直接复用系统配置的服务端地址，无需登录账号；首次启动自动生成主机ID（启动时打印到控制台日志）并只读展示、可复制给访问端；配对 Token 需在配置文件 / 本页填写（经 DPAPI 加密保存），未配置时启动报错；仅需配置名称与可访问网段，启动时上报主机ID + token 登记，同步校验握手并展示失败原因（如主机ID已被其他 token 占用），支持启动/停止；旧多被控端配置首次启动自动取第一端迁移。
 - **访问端 Visitor**：复用系统配置的服务端地址与登录会话，添加多个目标被控端（各自名称 + 主机ID + 配对 token，代表不同的远端被控端客户端），点击「连接」切换当前目标；特权服务通过命名管道 IPC 上报运行状态与服务端下发的有效网段；「特权服务状态」卡片可查看 IPC 状态、停止特权服务（UAC 提权执行 `sc.exe stop TunnelFlyVisitor`，停止前先通过 IPC 优雅停止代理并释放 WinTUN 适配器与分流路由）、重新启动/安装服务及清理残留路由。
 - **文件传输**：选择本机单个文件后点击「传输」，文件经现有 WSS + yamux 加密隧道发送到当前连接的目标被控端，实时展示进度并支持取消；被控端校验 SHA-256 后原子落盘到其「文件接收目录」（Windows 桌面端可在被控端页配置，留空默认 `%USERPROFILE%\Downloads\TunnelFly`），同名文件自动追加 `(1)`、`(2)` 而不覆盖。协议与安全设计见 `docs/06-客户端文件传输业务与技术设计.md`。
-- **实时日志**：汇总系统登录、被控端 Agent、访问端下发与特权服务（启动、登录、握手、断开/重连）事件。特权服务日志经 IPC 环形缓冲回传，并同步镜像到 `C:\ProgramData\TunnelFly\visitor-service.log`（上限 1 MiB），便于 GUI 未连接时排障；特权服务重装后日志游标自动重置，不会漏掉新服务的启动日志。另含托盘常驻与最小化运行、GitHub Releases 检查更新与自动更新。
+- **实时日志**：汇总系统登录、被控端 Agent、访问端下发与特权服务（启动、登录、握手、断开/重连）事件。特权服务日志经 IPC 环形缓冲回传，并同步镜像到 `C:\ProgramData\TunnelFly\visitor-service.log`（上限 1 MiB），便于 GUI 未连接时排障；特权服务重装后日志游标自动重置，不会漏掉新服务的启动日志。GUI 会比对特权服务的构建版本与认证协议版本，发现运行中的服务二进制过旧时在实时日志中提示并自动发起一次提权更新（UAC 确认；取消后可手动「一键安装服务」），更新完成后重置游标回放新服务的启动与连接日志。另含托盘常驻与最小化运行、GitHub Releases 检查更新与自动更新。
 
 ## 二、架构设计
 
@@ -238,6 +238,8 @@ User=tunnel-fly
 Group=tunnel-fly
 StateDirectory=tunnel-fly
 StateDirectoryMode=0700
+LogsDirectory=tunnel-fly
+LogsDirectoryMode=0755
 EnvironmentFile=/etc/tunnel-fly/agent.env
 ExecStart=/usr/local/bin/tunnel-agent -config /etc/tunnel-fly/agent.yaml
 Restart=always
@@ -260,14 +262,32 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now tunnel-agent
 sudo systemctl status tunnel-agent
 journalctl -u tunnel-agent -f          # 查看连接、断开、自动重连与业务流日志
+tail -f /var/log/tunnel-fly/agent.log  # 查看 logging.file 指定的日志文件（目录不可写时日志会回退到 journald/stderr）
 sudo systemctl restart tunnel-agent    # 修改 agent.yaml / agent.env 后重启
 sudo systemctl stop tunnel-agent
 ```
 
 说明：
 
-- Agent 默认从 `/etc/tunnel-fly/agent.yaml` 读取配置，也可通过 `-config <路径>` 指定；连接、断开与自动重连日志输出到 stderr，由 journald 收集（`agent.yaml` 中的 `logging.file` 为预留字段，CLI 暂未启用文件日志）。
+- Agent 默认从 `/etc/tunnel-fly/agent.yaml` 读取配置，也可通过 `-config <路径>` 指定；连接、断开与自动重连日志同时输出到 stderr（由 journald 收集）和 `logging.file` 指定的文件（如 `/var/log/tunnel-fly/agent.log`，目录会自动创建；运行用户需对该目录可写，systemd 单元中的 `LogsDirectory=tunnel-fly` 会自动创建并授权）。`logging.level` 支持 `debug` / `info` / `warn` / `error`，默认 `info`；日志文件无法打开时自动回退为仅输出 stderr 并在日志中告警，不会阻止 Agent 启动。访问端 `tunnel-visitor` 同样支持 `logging.level` 与 `logging.file`。若沿用旧版 systemd 单元（未含 `LogsDirectory=tunnel-fly`）或手动启动，请先执行 `sudo mkdir -p /var/log/tunnel-fly && sudo chown tunnel-fly:tunnel-fly /var/log/tunnel-fly`（访问端以 root 运行可直接创建目录）。
 - 主机ID自动持久化在状态文件（`$STATE_DIRECTORY/agent-state.json`，未设置时 `~/.config/tunnel-fly/agent-state.json`），重装/重启保持不变；如需重新生成，停止服务后删除该文件即可。配对 token 来自配置文件 `client.token`（或环境变量注入），未配置时启动直接报错退出。
 - 网络中断或服务端重启时 Agent 会按 `reconnect_min`→`reconnect_max` 自动重连；已建立连接断开会立即重置退避，无需手工重启服务。
 - 服务端证书链由客户端内嵌 CA 校验，Agent 不需要额外配置 `ca_file`；若使用私有 CA 签名证书，可在 `server` 下增加 `ca_file: /etc/tunnel-fly/ca.crt`。
 - 只有**访问端 Visitor** 才需要 `CAP_NET_ADMIN` / root 创建 TUN 与分流路由，被控端 Agent 无需任何特权。
+
+### 5. 常见启动失败排查
+
+- `code=exited, status=217/USER`：systemd 找不到单元里 `User=` / `Group=` 指定的账号（`Failed to determine user credentials`），二进制还没开始执行。检查 `systemctl cat tunnel-agent | grep -E 'User|Group'` 与 `id tunnel-fly`，补建账号后重启即可：
+
+  ```bash
+  sudo groupadd --system tunnel-fly
+  sudo useradd --system --no-create-home --shell /usr/sbin/nologin -g tunnel-fly tunnel-fly
+  # 目录归属：配置目录给 root:tunnel-fly，状态/日志/文件接收目录给 tunnel-fly
+  sudo chown root:tunnel-fly /etc/tunnel-fly && sudo chmod 0750 /etc/tunnel-fly
+  sudo chown -R tunnel-fly:tunnel-fly /var/lib/tunnel-fly /var/log/tunnel-fly
+  sudo systemctl daemon-reload && sudo systemctl restart tunnel-agent
+  ```
+
+  若确认单元里写的用户名与已建账号不一致，按 `id <账号>` 的实际名称修改 `User=` / `Group=`；不需要降权时也可以直接删除这两行（以 root 运行），但需自行保证日志与接收目录可写。
+- `code=exited, status=203/EXEC`：`ExecStart` 路径不存在或没有执行权限，核对二进制路径与 `chmod 0755`。
+- `code=exited, status=200/CHDIR` / `226/NAMESPACE`：通常是 `StateDirectory`、`ProtectSystem` 等沙箱选项与自定义路径冲突，确认单元中的目录都允许写入。

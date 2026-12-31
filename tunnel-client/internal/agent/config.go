@@ -57,6 +57,8 @@ func (c *Config) normalize() error {
 	c.Client.HostID = strings.TrimSpace(expandEnv(c.Client.HostID))
 	c.Client.Token = strings.TrimSpace(expandEnv(c.Client.Token))
 	c.Client.StateFile = strings.TrimSpace(expandEnv(c.Client.StateFile))
+	c.Logging.Level = strings.TrimSpace(expandEnv(c.Logging.Level))
+	c.Logging.File = strings.TrimSpace(expandEnv(c.Logging.File))
 	if c.Client.Name == "" {
 		c.Client.Name, _ = os.Hostname()
 	}

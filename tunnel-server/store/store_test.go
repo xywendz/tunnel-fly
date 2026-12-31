@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // TestOpenMigratesLegacyDatabaseWithoutHostID ensures databases created before
@@ -99,5 +100,77 @@ func TestOpenFreshDatabaseIsIdempotent(t *testing.T) {
 			t.Fatalf("Open #%d failed: %v", i+1, err)
 		}
 		_ = st.Close()
+	}
+}
+
+// TestDeleteClientRemovesDependents reproduces the admin "delete client" flow
+// on a client that has services, split routes with token ACLs and sessions.
+// Without removing dependents first SQLite returns
+// "FOREIGN KEY constraint failed (787)".
+func TestDeleteClientRemovesDependents(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "delete.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	owner := &User{Username: "admin", PasswordHash: "x", Role: "admin"}
+	if err := st.CreateUser(owner); err != nil {
+		t.Fatal(err)
+	}
+	c, tok, err := st.RegisterAgentClient("host-1", "hash-1", "", "pc", "linux", "amd64", "1.0", "127.0.0.1", owner.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ReplaceServices(c.ID, []Service{{Name: "ssh", Protocol: "raw_tcp", LocalIP: "127.0.0.1", LocalPort: 22, Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	routes, err := st.ReplaceRoutes(c.ID, []Route{{Name: "lan", CIDR: "192.168.1.0/24", PortPolicy: "all", Enabled: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetTokenRouteACL(tok.ID, []TokenRouteACL{{TokenID: tok.ID, ClientRouteID: routes[0].ID, PortPolicy: "allow", Ports: sql.NullString{String: "22", Valid: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if _, err := st.DB().Exec(`INSERT INTO visitor_sessions(id,user_id,token_id,client_id,started_at,last_seen) VALUES('vis-1',?,?,?,?,?)`,
+		owner.ID, tok.ID, c.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`INSERT INTO sessions(id,client_id,user_id,started_at,last_seen) VALUES('sess-1',?,?,?,?)`,
+		c.ID, owner.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replacing routes must keep token ACLs (re-attached by route name).
+	replaced, err := st.ReplaceRoutes(c.ID, []Route{{Name: "lan", CIDR: "192.168.1.0/24", PortPolicy: "all", Enabled: true}})
+	if err != nil {
+		t.Fatalf("ReplaceRoutes with existing ACLs: %v", err)
+	}
+	rules, err := st.TokenRouteRules(tok.ID)
+	if err != nil || len(rules) != 1 || rules[0].ClientRouteID != replaced[0].ID || rules[0].PortPolicy != "allow" {
+		t.Fatalf("ACL not preserved across route replace: rules=%+v err=%v", rules, err)
+	}
+
+	if err := st.DeleteClient(c.ID); err != nil {
+		t.Fatalf("DeleteClient: %v", err)
+	}
+	for tag, q := range map[string]string{
+		"clients":          `SELECT COUNT(*) FROM clients`,
+		"services":         `SELECT COUNT(*) FROM services`,
+		"client_routes":    `SELECT COUNT(*) FROM client_routes`,
+		"token_route_acl":  `SELECT COUNT(*) FROM token_route_acl`,
+		"visitor_sessions": `SELECT COUNT(*) FROM visitor_sessions`,
+		"sessions":         `SELECT COUNT(*) FROM sessions`,
+		"tokens":           `SELECT COUNT(*) FROM tokens`,
+		"token_grants":     `SELECT COUNT(*) FROM token_grants`,
+	} {
+		var n int
+		if err := st.DB().QueryRow(q).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("%s still has %d rows after DeleteClient (err=%v)", tag, n, err)
+		}
+	}
+	// The same host/token can register again after deletion (no UNIQUE clash).
+	if _, _, err := st.RegisterAgentClient("host-1", "hash-1", "", "pc", "linux", "amd64", "1.0", "127.0.0.1", owner.ID); err != nil {
+		t.Fatalf("re-register after delete: %v", err)
 	}
 }

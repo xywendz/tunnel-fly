@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"tunnel-client/internal/agent"
+	"tunnel-client/internal/logging"
 )
 
 func main() {
@@ -19,6 +20,13 @@ func main() {
 		slog.Error("load config failed", "err", err)
 		os.Exit(1)
 	}
+	closer, logErr := logging.Setup(cfg.Logging.Level, cfg.Logging.File)
+	if closer != nil {
+		defer closer.Close()
+	}
+	if logErr != nil {
+		slog.Warn("文件日志初始化失败，已回退为仅输出到 stderr", "level", cfg.Logging.Level, "file", cfg.Logging.File, "err", logErr)
+	}
 	a, err := agent.New(cfg)
 	if err != nil {
 		slog.Error("init agent failed", "err", err)
@@ -26,7 +34,8 @@ func main() {
 	}
 	a.Start()
 	slog.Info("tunnel agent starting (connection established asynchronously; check logs for login/connect errors)",
-		"server", cfg.Server.Address, "client", cfg.Client.Name, "host_id", a.HostID())
+		"server", cfg.Server.Address, "client", cfg.Client.Name, "host_id", a.HostID(),
+		"log_level", cfg.Logging.Level, "log_file", cfg.Logging.File)
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
 	<-ch

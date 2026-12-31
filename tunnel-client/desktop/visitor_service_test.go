@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"tunnel-client/desktop/internal/selfupdate"
 	"tunnel-client/internal/ipc"
 )
 
@@ -31,6 +32,21 @@ func TestServiceVersionCompatible(t *testing.T) {
 	}
 	if ok, _ := serviceVersionCompatible(nil); ok {
 		t.Fatal("nil status accepted")
+	}
+}
+
+func TestServiceBuildMatches(t *testing.T) {
+	if !serviceBuildMatches(&ipc.Status{AuthVersion: ipc.AuthProtocolVersion, Version: selfupdate.Version}) {
+		t.Fatal("same build version should match")
+	}
+	if serviceBuildMatches(&ipc.Status{AuthVersion: ipc.AuthProtocolVersion, Version: "old-build"}) {
+		t.Fatal("stale service build must be flagged so it gets upgraded")
+	}
+	if serviceBuildMatches(&ipc.Status{AuthVersion: ipc.AuthProtocolVersion}) {
+		t.Fatal("service without a build version must be flagged")
+	}
+	if serviceBuildMatches(nil) {
+		t.Fatal("nil status must not match")
 	}
 }
 

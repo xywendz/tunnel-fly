@@ -49,6 +49,10 @@ type Config struct {
 	LocalListeners   []LocalListener `yaml:"local_listeners"`
 	MaxStreams       int             `yaml:"max_streams"`
 	NewStreamsPerSec int             `yaml:"new_streams_per_sec"`
+	Logging          struct {
+		Level string `yaml:"level"`
+		File  string `yaml:"file"`
+	} `yaml:"logging"`
 
 	HeartbeatInterval time.Duration `yaml:"-"`
 }
@@ -59,6 +63,8 @@ func (c *Config) normalize() error {
 	c.Auth.Username = strings.TrimSpace(expandEnv(c.Auth.Username))
 	c.Auth.Password = expandEnv(c.Auth.Password)
 	c.Auth.Token = strings.TrimSpace(expandEnv(c.Auth.Token))
+	c.Logging.Level = strings.TrimSpace(expandEnv(c.Logging.Level))
+	c.Logging.File = strings.TrimSpace(expandEnv(c.Logging.File))
 	if c.Server.Address == "" {
 		return fmt.Errorf("server.address is required")
 	}

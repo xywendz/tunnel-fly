@@ -6,6 +6,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
+LogsDirectory=tunnel-fly
+LogsDirectoryMode=0755
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
 EnvironmentFile=-/etc/tunnel-fly/visitor.env
