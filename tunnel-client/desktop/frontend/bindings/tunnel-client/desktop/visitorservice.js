@@ -17,10 +17,30 @@ import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Cr
 import * as $models from "./models.js";
 
 /**
+ * @param {string} id
+ * @returns {$CancellablePromise<$models.ServiceResult>}
+ */
+export function CancelFileTransfer(id) {
+    return $Call.ByID(1253474860, id).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType0($result);
+    }));
+}
+
+/**
  * @returns {$CancellablePromise<$models.ServiceResult>}
  */
 export function CleanupRoutes() {
     return $Call.ByID(3055537411).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType0($result);
+    }));
+}
+
+/**
+ * @param {string} id
+ * @returns {$CancellablePromise<$models.ServiceResult>}
+ */
+export function GetFileTransfer(id) {
+    return $Call.ByID(306105308, id).then(/** @type {($result: any) => any} */(($result) => {
         return $$createType0($result);
     }));
 }
@@ -45,12 +65,25 @@ export function InstallCommand() {
 
 /**
  * InstallService launches an elevated command prompt (UAC) to register and
- * start the LocalSystem visitor service. It returns as soon as the elevated
- * process is spawned; the GUI polls the pipe for readiness.
+ * start the LocalSystem visitor service, then waits for the elevated install
+ * to finish and for the IPC pipe to become ready.
  * @returns {$CancellablePromise<void>}
  */
 export function InstallService() {
     return $Call.ByID(670720837);
+}
+
+/**
+ * SendFile asks the privileged visitor service to start sending a local file to
+ * the currently connected controlled end. The call returns immediately with the
+ * initial task status; progress is polled via GetFileTransfer.
+ * @param {string} path
+ * @returns {$CancellablePromise<$models.ServiceResult>}
+ */
+export function SendFile(path) {
+    return $Call.ByID(338977671, path).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType0($result);
+    }));
 }
 
 /**
@@ -73,6 +106,27 @@ export function Stop() {
     return $Call.ByID(1368224655).then(/** @type {($result: any) => any} */(($result) => {
         return $$createType0($result);
     }));
+}
+
+/**
+ * StopService stops the LocalSystem visitor service through an elevated
+ * sc.exe stop (UAC). It first asks the running proxy to stop over IPC so the
+ * WinTUN adapter and split routes are released gracefully, then waits until the
+ * service reports SERVICE_STOPPED and its named pipe is gone.
+ * @returns {$CancellablePromise<void>}
+ */
+export function StopService() {
+    return $Call.ByID(2104051346);
+}
+
+/**
+ * StopServiceCommand returns an elevated command that stops the privileged
+ * visitor service. Stopping the service runs its shutdown path, which releases
+ * the WinTUN adapter and removes the split routes.
+ * @returns {$CancellablePromise<string>}
+ */
+export function StopServiceCommand() {
+    return $Call.ByID(2108218643);
 }
 
 // Private type creation functions

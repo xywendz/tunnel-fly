@@ -149,3 +149,21 @@ td input, td select { min-width: 70px; }
   font-size: 16px; line-height: 1; padding: 0 2px; opacity: .85; flex: none;
 }
 .toast-close:hover { opacity: 1; }
+
+/* File transfer page */
+.transfer-pick {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 12px; border: 1px dashed var(--border); border-radius: 8px; background: var(--surface-alt);
+}
+.picked-file { flex: 1; min-width: 160px; }
+.picked-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picked-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transfer-panel {
+  margin-top: 14px; padding: 12px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-alt); display: flex; flex-direction: column; gap: 8px;
+}
+.progress-track { height: 10px; border-radius: 99px; background: #e2e8f0; overflow: hidden; }
+.progress-fill { height: 100%; border-radius: 99px; background: var(--primary); transition: width .2s ease; }
+.progress-fill.completed { background: var(--success); }
+.progress-fill.failed { background: var(--danger); }
+.progress-fill.cancelled { background: #94a3b8; }

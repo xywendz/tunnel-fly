@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -257,6 +258,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/clients/{id}/disconnect", s.admin(s.apiDisconnectClient))
 	mux.HandleFunc("GET /api/v1/clients/{id}/services", s.auth(s.apiClientServices))
 	mux.HandleFunc("GET /api/v1/clients/{id}/routes", s.auth(s.apiClientRoutes))
+	mux.HandleFunc("GET /api/v1/clients/{id}/token", s.admin(s.apiClientToken))
 	mux.HandleFunc("GET /api/v1/visitors", s.auth(s.apiListVisitors))
 	mux.HandleFunc("POST /api/v1/visitors/{id}/disconnect", s.admin(s.apiDisconnectVisitor))
 	mux.HandleFunc("GET /api/v1/audit", s.auth(s.apiAudit))
@@ -346,8 +348,7 @@ func nullString(v string) sql.NullString { return sql.NullString{String: v, Vali
 
 func (s *Server) apiAgentLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Username   string `json:"username"`
-		Password   string `json:"password"`
+		HostID     string `json:"host_id"`
 		Token      string `json:"token"`
 		ClientName string `json:"client_name"`
 		OS         string `json:"os"`
@@ -358,60 +359,58 @@ func (s *Server) apiAgentLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, protocol.ErrAuthFailed, err.Error(), nil)
 		return
 	}
-	u, err := s.st.UserByUsername(req.Username)
-	if err != nil || u.Status != "active" || !auth.VerifyPassword(u.PasswordHash, req.Password) {
-		writeJSON(w, protocol.ErrAuthFailed, protocol.ErrorMessage(protocol.ErrAuthFailed), nil)
+	hostID, err := protocol.NormalizeHostID(req.HostID)
+	if err != nil {
+		writeJSON(w, protocol.ErrTokenInvalid, "主机ID格式无效（示例：HOST-1A2B-3C4D-5E6F-7A8B）", nil)
 		return
 	}
 	token := strings.TrimSpace(req.Token)
 	if token == "" {
-		writeJSON(w, protocol.ErrTokenInvalid, "请先在 Agent 端设置配对 token", nil)
+		writeJSON(w, protocol.ErrTokenInvalid, "token 不能为空", nil)
 		return
 	}
-	hash := auth.HashToken(s.pepper, token)
+	ownerID, err := s.st.OwnerUserID()
+	if err != nil {
+		writeJSON(w, protocol.ErrInternal, "no owner user for agent registration: "+err.Error(), nil)
+		return
+	}
 	if req.ClientName == "" {
-		req.ClientName = "agent-" + strconv.FormatInt(u.ID, 10)
+		req.ClientName = hostID
 	}
-	// First-come-first-served: reject a token already owned by another client
-	// before creating any client row, so a rejected agent leaves no phantom row.
-	var boundClientID, existingClientID int64
-	_ = s.st.DB().QueryRow(`SELECT client_id FROM tokens WHERE secret_hash=?`, hash).Scan(&boundClientID)
-	_ = s.st.DB().QueryRow(`SELECT id FROM clients WHERE name=? AND user_id=?`, req.ClientName, u.ID).Scan(&existingClientID)
-	if boundClientID != 0 && (existingClientID == 0 || boundClientID != existingClientID) {
-		writeJSON(w, protocol.ErrTokenInvalid, "token 已被其他被控端占用，请更换 token", nil)
-		return
-	}
-	c := &store.Client{
-		UserID: u.ID, Name: req.ClientName, OS: req.OS, Arch: req.Arch,
-		Version: req.Version, LastIP: remoteIP(r),
-	}
-	if err := s.st.UpsertClient(c); err != nil {
+	tokenHash := auth.HashHostToken(s.pepper, hostID, token)
+	tokenEnc, err := auth.EncryptToken(s.pepper, token)
+	if err != nil {
 		writeJSON(w, protocol.ErrInternal, err.Error(), nil)
 		return
 	}
-	// The Agent reports its own pairing token; the server registers it and
-	// binds it to this client (no admin pre-issuance required).
-	tok, err := s.st.RegisterAgentToken(hash, uint32(c.ID), u.ID)
+	c, tok, err := s.st.RegisterAgentClient(hostID, tokenHash, tokenEnc, req.ClientName, req.OS, req.Arch, req.Version, remoteIP(r), ownerID)
 	if err != nil {
-		writeJSON(w, protocol.ErrTokenInvalid, "token 登记失败: "+err.Error(), nil)
+		if errors.Is(err, store.ErrHostTokenConflict) {
+			writeJSON(w, protocol.ErrTokenInvalid, "主机ID已被其他 token 占用，请重新生成被控端身份", nil)
+			return
+		}
+		writeJSON(w, protocol.ErrTokenInvalid, "被控端登记失败: "+err.Error(), nil)
 		return
 	}
-	_, _ = s.st.DB().Exec(`UPDATE clients SET token_id=? WHERE id=?`, tok.ID, c.ID)
 	jwt, err := auth.SignJWT(s.jwtSecret, auth.Claims{
-		UserID: u.ID, ClientID: uint32(c.ID), TokenID: tok.ID, Role: u.Role, Subject: u.Username,
+		ClientID: uint32(c.ID), TokenID: tok.ID, Role: "agent", Subject: hostID,
 	}, 24*time.Hour)
 	if err != nil {
 		writeJSON(w, protocol.ErrInternal, err.Error(), nil)
 		return
 	}
-	s.audit(store.AuditEntry{UserID: nullInt64(u.ID), ClientID: nullInt64(c.ID), Action: "login", Result: "allow"})
-	writeJSON(w, 0, "ok", map[string]any{"client_id": c.ID, "token_id": tok.ID, "access_token": jwt, "expires_in": 86400})
+	s.audit(store.AuditEntry{ClientID: nullInt64(c.ID), Action: "agent_login", Result: "allow"})
+	writeJSON(w, 0, "ok", map[string]any{
+		"host_id": hostID, "client_id": c.ID, "token_id": tok.ID,
+		"access_token": jwt, "expires_in": 86400,
+	})
 }
 
 func (s *Server) apiVisitorLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
+		HostID   string `json:"host_id"`
 		Token    string `json:"token"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
@@ -423,19 +422,28 @@ func (s *Server) apiVisitorLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, protocol.ErrAuthFailed, protocol.ErrorMessage(protocol.ErrAuthFailed), nil)
 		return
 	}
+	hostID, err := protocol.NormalizeHostID(req.HostID)
+	if err != nil {
+		writeJSON(w, protocol.ErrTokenInvalid, "请输入正确的主机ID（示例：HOST-1A2B-3C4D-5E6F-7A8B）", nil)
+		return
+	}
 	token := strings.TrimSpace(req.Token)
 	if token == "" {
 		writeJSON(w, protocol.ErrTokenInvalid, "请输入被控端配对 token", nil)
 		return
 	}
-	hash := auth.HashToken(s.pepper, token)
-	// Any authenticated user who knows the Agent-reported token may pair to it.
-	tok, err := s.st.ValidTokenForVisitor(hash, u.ID)
+	client, err := s.st.ClientByHostID(hostID)
 	if err != nil {
-		writeJSON(w, protocol.ErrTokenInvalid, protocol.ErrorMessage(protocol.ErrTokenInvalid), nil)
+		writeJSON(w, protocol.ErrTokenInvalid, "主机ID或 token 不正确", nil)
 		return
 	}
-	clientID := uint32(tok.ClientID.Int64)
+	hash := auth.HashHostToken(s.pepper, hostID, token)
+	tok, err := s.st.ValidToken(hash, uint32(client.ID), u.ID)
+	if err != nil {
+		writeJSON(w, protocol.ErrTokenInvalid, "主机ID或 token 不正确", nil)
+		return
+	}
+	clientID := uint32(client.ID)
 	s.mu.RLock()
 	_, online := s.agents[clientID]
 	s.mu.RUnlock()
@@ -451,7 +459,10 @@ func (s *Server) apiVisitorLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(store.AuditEntry{UserID: nullInt64(u.ID), ClientID: nullInt64(int64(clientID)), Action: "visitor_login", Result: "allow"})
-	writeJSON(w, 0, "ok", map[string]any{"client_id": clientID, "token_id": tok.ID, "access_token": jwt, "expires_in": 43200})
+	writeJSON(w, 0, "ok", map[string]any{
+		"client_id": clientID, "client_name": client.Name, "host_id": hostID,
+		"token_id": tok.ID, "access_token": jwt, "expires_in": 43200,
+	})
 }
 
 func (s *Server) apiAuthLogin(w http.ResponseWriter, r *http.Request) {
@@ -872,7 +883,12 @@ func (s *Server) relayToAgent(as *AgentSession, h *protocol.StreamHeader, client
 	if onReady != nil {
 		onReady()
 	}
-	in, out := forward.Relay(clientConn, stream, forward.IdleTimeout("raw_tcp", h.DstPort))
+	var in, out int64
+	if accessMode == "file_transfer" {
+		in, out = forward.RelayFileTransfer(clientConn, stream, forward.IdleTimeout("raw_tcp", h.DstPort))
+	} else {
+		in, out = forward.Relay(clientConn, stream, forward.IdleTimeout("raw_tcp", h.DstPort))
+	}
 	s.audit(store.AuditEntry{
 		UserID: nullInt64(userID), ClientID: nullInt64(int64(as.ClientID)),
 		ServiceID: nullInt64(int64(h.ServiceID)), AccessMode: nullString(accessMode),
@@ -1015,12 +1031,26 @@ func (s *Server) handleVisitorStream(vs *VisitorSession, stream net.Conn) {
 		return
 	}
 	visitorSrc, _ := netip.ParseAddrPort(vs.RemoteIP + ":0")
+	fileTransfer := h.IsFileTransfer()
+	if fileTransfer && (h.Protocol != protocol.ProtoFileTransfer || h.IsRouteMode()) {
+		_ = protocol.WriteAck(stream, protocol.ErrProtoMismatch)
+		return
+	}
+	if !fileTransfer && h.Protocol == protocol.ProtoFileTransfer {
+		_ = protocol.WriteAck(stream, protocol.ErrProtoMismatch)
+		return
+	}
+	accessMode := "host_proxy"
+	if fileTransfer {
+		accessMode = "file_transfer"
+	}
 	decision := s.acl.Authorize(acl.Request{
 		UserID:        vs.UserID,
 		TokenHash:     vs.TokenHash,
 		ClientID:      vs.ClientID,
 		ServiceID:     h.ServiceID,
 		RouteMode:     h.IsRouteMode(),
+		FileTransfer:  fileTransfer,
 		Protocol:      h.Protocol,
 		SrcIP:         visitorSrc.Addr(),
 		DstIP:         h.DestAddr(),
@@ -1030,13 +1060,18 @@ func (s *Server) handleVisitorStream(vs *VisitorSession, stream net.Conn) {
 	})
 	if !decision.Allow {
 		_ = protocol.WriteAck(stream, decision.Code)
+		var auditProtocol sql.NullString
+		if fileTransfer {
+			auditProtocol = nullString("file_transfer")
+		}
 		s.audit(store.AuditEntry{
 			UserID: nullInt64(vs.UserID), ClientID: nullInt64(int64(vs.ClientID)),
 			VisitorSessionID: nullString(vs.ID), RouteID: nullInt64(int64(h.ServiceID)),
-			AccessMode: nullString("host_proxy"), RequestID: nullString(strconv.FormatUint(h.RequestID, 10)),
+			AccessMode: nullString(accessMode), RequestID: nullString(strconv.FormatUint(h.RequestID, 10)),
 			Action: "stream_open", SrcIP: nullString(h.SourceAddr().String()),
 			DstIP: nullString(h.DestAddr().String()), DstPort: nullInt64(int64(h.DstPort)),
-			Result: "deny", Reason: nullString(decision.Reason),
+			Protocol: auditProtocol,
+			Result:   "deny", Reason: nullString(decision.Reason),
 		})
 		return
 	}
@@ -1052,7 +1087,7 @@ func (s *Server) handleVisitorStream(vs *VisitorSession, stream net.Conn) {
 	// Replace SrcIP/SrcPort with the visitor's real public IP:port for ACL & audit.
 	forwardH := *h
 	forwardH.SetSource(visitorSrc)
-	code := s.relayToAgent(as, &forwardH, stream, vs.UserID, "host_proxy", decision, func() {
+	code := s.relayToAgent(as, &forwardH, stream, vs.UserID, accessMode, decision, func() {
 		_ = protocol.WriteAck(stream, 0)
 	})
 	if code != 0 {

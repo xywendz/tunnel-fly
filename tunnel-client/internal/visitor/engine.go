@@ -340,6 +340,7 @@ var errStopped = errors.New("visitor stopped")
 
 func (e *Engine) login() (string, error) {
 	body, _ := json.Marshal(map[string]string{
+		"host_id":  e.cfg.Auth.HostID,
 		"username": e.cfg.Auth.Username,
 		"password": e.cfg.Auth.Password,
 		"token":    e.cfg.Auth.Token,

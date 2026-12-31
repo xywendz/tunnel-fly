@@ -60,7 +60,7 @@ func callIPC(req ipc.Request) (ServiceResult, uint64) {
 				return ServiceResult{
 					OK: resp.OK, Message: resp.Message,
 					Status: resp.Status, Routes: resp.Routes,
-					Logs: resp.Logs,
+					Logs: resp.Logs, Transfer: resp.Transfer,
 				}, resp.LogSeq
 			}
 			lastErr = callErr
@@ -97,36 +97,37 @@ func (s *VisitorService) StartTarget(targetID string) ServiceResult {
 	if targetID == "" {
 		targetID = snap.visitorTargets.Selected
 	}
-	var token string
+	var hostID, token string
 	found := false
 	for _, t := range snap.visitorTargets.Targets {
 		if t.ID == targetID {
-			token = t.Token
+			hostID, token = t.HostID, t.Token
 			found = true
 			break
 		}
 	}
-	if !found || strings.TrimSpace(token) == "" {
-		return ServiceResult{OK: false, Message: "未找到该被控端或 token 为空，请先在访问端页面添加名称与 token"}
+	if !found || strings.TrimSpace(hostID) == "" || strings.TrimSpace(token) == "" {
+		return ServiceResult{OK: false, Message: "未找到该被控端或主机ID/配对 token 为空，请先在访问端页面填写主机ID与配对 token"}
 	}
 	if snap.sys.ServerAddress == "" || snap.username == "" || snap.password == "" {
 		return ServiceResult{OK: false, Message: "请先在系统配置中设置服务端地址并登录用户账号"}
 	}
 	vc := snap.visitor
 	cfg := &ipc.Config{
-		ServerAddress:      snap.sys.ServerAddress,
-		Username:           snap.username,
-		Password:           snap.password,
-		Token:              token,
-		TargetID:           targetID,
-		Mode:               vc.Mode,
-		TunName:            vc.TunName,
-		VirtualIP:          vc.VirtualIP,
-		MTU:                vc.MTU,
-		ConflictPolicy:     vc.ConflictPolicy,
-		FailClosed:         vc.FailClosed,
-		MaxStreams:         vc.MaxStreams,
-		NewStreamsPerSec:   vc.NewStreamsPerSec,
+		ServerAddress:    snap.sys.ServerAddress,
+		HostID:           hostID,
+		Username:         snap.username,
+		Password:         snap.password,
+		Token:            token,
+		TargetID:         targetID,
+		Mode:             vc.Mode,
+		TunName:          vc.TunName,
+		VirtualIP:        vc.VirtualIP,
+		MTU:              vc.MTU,
+		ConflictPolicy:   vc.ConflictPolicy,
+		FailClosed:       vc.FailClosed,
+		MaxStreams:       vc.MaxStreams,
+		NewStreamsPerSec: vc.NewStreamsPerSec,
 	}
 	for _, ll := range vc.LocalListeners {
 		cfg.LocalListeners = append(cfg.LocalListeners, ipc.LocalListener{Listen: ll.Listen, Target: ll.Target})
@@ -140,6 +141,31 @@ func (s *VisitorService) Stop() ServiceResult {
 
 func (s *VisitorService) CleanupRoutes() ServiceResult {
 	return s.call(ipc.Request{Action: "cleanup_routes"})
+}
+
+// SendFile asks the privileged visitor service to start sending a local file to
+// the currently connected controlled end. The call returns immediately with the
+// initial task status; progress is polled via GetFileTransfer.
+func (s *VisitorService) SendFile(path string) ServiceResult {
+	return s.call(ipc.Request{Action: "send_file", Path: path})
+}
+
+func (s *VisitorService) GetFileTransfer(id string) ServiceResult {
+	return s.call(ipc.Request{Action: "file_status", TransferID: id})
+}
+
+func (s *VisitorService) CancelFileTransfer(id string) ServiceResult {
+	return s.call(ipc.Request{Action: "cancel_file", TransferID: id})
+}
+
+// visitorServiceName is the Windows service name of the LocalSystem visitor.
+const visitorServiceName = "TunnelFlyVisitor"
+
+// StopServiceCommand returns an elevated command that stops the privileged
+// visitor service. Stopping the service runs its shutdown path, which releases
+// the WinTUN adapter and removes the split routes.
+func (s *VisitorService) StopServiceCommand() string {
+	return "sc.exe stop " + visitorServiceName
 }
 
 // InstallCommand returns an elevated command to (re)install and start the
@@ -168,6 +194,6 @@ func (s *VisitorService) InstallCommand() string {
 	}
 	// Stop/delete any stale registration first so the command is idempotent.
 	return fmt.Sprintf(
-		`%ssc.exe stop TunnelFlyVisitor >nul 2>nul & sc.exe delete TunnelFlyVisitor >nul 2>nul & sc.exe create TunnelFlyVisitor binPath= "%s --config %s" start= auto obj= LocalSystem && sc.exe start TunnelFlyVisitor`,
-		copyDLL, svc, strings.ReplaceAll(ipc.ConfigPath, `"`, `\"`))
+		`%ssc.exe stop %s >nul 2>nul & sc.exe delete %s >nul 2>nul & sc.exe create %s binPath= "%s --config %s" start= auto obj= LocalSystem && sc.exe start %s`,
+		copyDLL, visitorServiceName, visitorServiceName, visitorServiceName, svc, strings.ReplaceAll(ipc.ConfigPath, `"`, `\"`), visitorServiceName)
 }

@@ -7,6 +7,101 @@
 import { Create as $Create } from "@wailsio/runtime";
 
 /**
+ * FileTransferStatus is the asynchronous send_file task snapshot returned over IPC.
+ */
+export class FileTransferStatus {
+    /**
+     * Creates a new FileTransferStatus instance.
+     * @param {Partial<FileTransferStatus>} [$$source = {}] - The source object to create the FileTransferStatus.
+     */
+    constructor($$source = {}) {
+        if (!("id" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["id"] = "";
+        }
+        if (!("file_name" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["file_name"] = "";
+        }
+        if (!("file_size" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["file_size"] = 0;
+        }
+        if (!("bytes_sent" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["bytes_sent"] = 0;
+        }
+        if (!("state" in $$source)) {
+            /**
+             * running | completed | failed | cancelled
+             * @member
+             * @type {string}
+             */
+            this["state"] = "";
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["message"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["saved_path"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["sha256"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | undefined}
+             */
+            this["started_at_ms"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | undefined}
+             */
+            this["finished_at_ms"] = undefined;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new FileTransferStatus instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {FileTransferStatus}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new FileTransferStatus(/** @type {Partial<FileTransferStatus>} */($$parsedSource));
+    }
+}
+
+/**
  * LocalListener is an optional local port-forwarding rule.
  */
 export class LocalListener {
@@ -60,14 +155,14 @@ export class Status {
         if (/** @type {any} */(false)) {
             /**
              * @member
-             * @type {boolean}
+             * @type {boolean | undefined}
              */
             this["connected"] = undefined;
         }
         if (/** @type {any} */(false)) {
             /**
              * @member
-             * @type {string}
+             * @type {string | undefined}
              */
             this["target_id"] = undefined;
         }
@@ -116,10 +211,10 @@ export class Status {
      * @returns {Status}
      */
     static createFrom($$source = {}) {
-        const $$createField4_0 = $$createType0;
+        const $$createField6_0 = $$createType0;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("local_addrs" in $$parsedSource) {
-            $$parsedSource["local_addrs"] = $$createField4_0($$parsedSource["local_addrs"]);
+            $$parsedSource["local_addrs"] = $$createField6_0($$parsedSource["local_addrs"]);
         }
         return new Status(/** @type {Partial<Status>} */($$parsedSource));
     }

@@ -18,6 +18,7 @@ type Request struct {
 	ClientID      uint32
 	ServiceID     uint32 // services.id or client_routes.id
 	RouteMode     bool
+	FileTransfer  bool // visitor -> paired agent file push; no route/service required
 	Protocol      protocol.Protocol
 	SrcIP         netip.Addr
 	DstIP         netip.Addr
@@ -92,6 +93,19 @@ func (e *Engine) Authorize(req Request) Decision {
 	}
 	if req.MaxStreams > 0 && req.ActiveStreams >= req.MaxStreams {
 		return Deny(protocol.ErrQuotaExceeded, "concurrent stream limit exceeded")
+	}
+
+	// File transfer is authorized at the paired-session level: the visitor's
+	// token must be valid and bound to the target client, but no exposed
+	// service or route is needed. The agent enforces its own receive policy.
+	if req.FileTransfer {
+		if req.Protocol != protocol.ProtoFileTransfer {
+			return Deny(protocol.ErrProtoMismatch, "protocol mismatch")
+		}
+		return Decision{Allow: true, TokenID: tok.ID, Reason: "file_transfer"}
+	}
+	if req.Protocol == protocol.ProtoFileTransfer {
+		return Deny(protocol.ErrProtoMismatch, "file transfer flag missing")
 	}
 
 	if req.RouteMode {

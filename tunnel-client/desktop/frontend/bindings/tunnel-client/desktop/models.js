@@ -15,8 +15,9 @@ import * as protocol$0 from "../internal/protocol/models.js";
 
 /**
  * ControlledEnd is the single controlled-end agent running on this client.
- * Only name/token are required to run; routes are optional and reported to the
- * server, which then dispatches them to the visitor.
+ * Only name/host_id/token are needed to run; routes are optional and reported
+ * to the server, which then dispatches them to the visitor. HostID and Token
+ * are generated automatically on first start when empty.
  */
 export class ControlledEnd {
     /**
@@ -31,12 +32,26 @@ export class ControlledEnd {
              */
             this["name"] = "";
         }
+        if (!("host_id" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["host_id"] = "";
+        }
         if (!("token" in $$source)) {
             /**
              * @member
              * @type {string}
              */
             this["token"] = "";
+        }
+        if (!("receive_dir" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["receive_dir"] = "";
         }
         if (!("routes" in $$source)) {
             /**
@@ -55,10 +70,10 @@ export class ControlledEnd {
      * @returns {ControlledEnd}
      */
     static createFrom($$source = {}) {
-        const $$createField2_0 = $$createType1;
+        const $$createField4_0 = $$createType1;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("routes" in $$parsedSource) {
-            $$parsedSource["routes"] = $$createField2_0($$parsedSource["routes"]);
+            $$parsedSource["routes"] = $$createField4_0($$parsedSource["routes"]);
         }
         return new ControlledEnd(/** @type {Partial<ControlledEnd>} */($$parsedSource));
     }
@@ -87,6 +102,27 @@ export class ControlledEndStatus {
              */
             this["client_id"] = 0;
         }
+        if (!("host_id" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["host_id"] = "";
+        }
+        if (!("token" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["token"] = "";
+        }
+        if (!("receive_dir" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["receive_dir"] = "";
+        }
         if (!("detail" in $$source)) {
             /**
              * @member
@@ -94,12 +130,12 @@ export class ControlledEndStatus {
              */
             this["detail"] = "";
         }
-        if (!("error" in $$source)) {
+        if (/** @type {any} */(false)) {
             /**
              * @member
-             * @type {string}
+             * @type {string | undefined}
              */
-            this["error"] = "";
+            this["error"] = undefined;
         }
 
         Object.assign(this, $$source);
@@ -162,6 +198,51 @@ export class LoginResult {
 }
 
 /**
+ * SelectedFile is the local file chosen in the native open-file dialog.
+ */
+export class SelectedFile {
+    /**
+     * Creates a new SelectedFile instance.
+     * @param {Partial<SelectedFile>} [$$source = {}] - The source object to create the SelectedFile.
+     */
+    constructor($$source = {}) {
+        if (!("path" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["path"] = "";
+        }
+        if (!("name" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["name"] = "";
+        }
+        if (!("size" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["size"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new SelectedFile instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {SelectedFile}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new SelectedFile(/** @type {Partial<SelectedFile>} */($$parsedSource));
+    }
+}
+
+/**
  * ServiceResult is the response type returned by Visitor IPC calls.
  */
 export class ServiceResult {
@@ -205,6 +286,13 @@ export class ServiceResult {
              */
             this["logs"] = undefined;
         }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {ipc$0.FileTransferStatus | null | undefined}
+             */
+            this["transfer"] = undefined;
+        }
 
         Object.assign(this, $$source);
     }
@@ -217,12 +305,20 @@ export class ServiceResult {
     static createFrom($$source = {}) {
         const $$createField2_0 = $$createType3;
         const $$createField3_0 = $$createType1;
+        const $$createField4_0 = $$createType4;
+        const $$createField5_0 = $$createType6;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("status" in $$parsedSource) {
             $$parsedSource["status"] = $$createField2_0($$parsedSource["status"]);
         }
         if ("routes" in $$parsedSource) {
             $$parsedSource["routes"] = $$createField3_0($$parsedSource["routes"]);
+        }
+        if ("logs" in $$parsedSource) {
+            $$parsedSource["logs"] = $$createField4_0($$parsedSource["logs"]);
+        }
+        if ("transfer" in $$parsedSource) {
+            $$parsedSource["transfer"] = $$createField5_0($$parsedSource["transfer"]);
         }
         return new ServiceResult(/** @type {Partial<ServiceResult>} */($$parsedSource));
     }
@@ -231,6 +327,9 @@ export class ServiceResult {
 /**
  * SystemConfig holds machine-wide connection and user settings. The single
  * controlled-end agent and the visitor share the same server and logged-in user.
+ * Password is the locally decrypted credential returned to the GUI so the login
+ * page can keep the username/password on this machine; SaveConfig never writes
+ * it in plaintext (only the DPAPI-encrypted password_enc is persisted).
  */
 export class SystemConfig {
     /**
@@ -252,12 +351,12 @@ export class SystemConfig {
              */
             this["username"] = "";
         }
-        if (!("password" in $$source)) {
+        if (/** @type {any} */(false)) {
             /**
              * @member
-             * @type {string}
+             * @type {string | undefined}
              */
-            this["password"] = "";
+            this["password"] = undefined;
         }
         if (!("remember" in $$source)) {
             /**
@@ -311,12 +410,12 @@ export class SystemStatus {
              */
             this["role"] = "";
         }
-        if (!("error" in $$source)) {
+        if (/** @type {any} */(false)) {
             /**
              * @member
-             * @type {string}
+             * @type {string | undefined}
              */
-            this["error"] = "";
+            this["error"] = undefined;
         }
 
         Object.assign(this, $$source);
@@ -416,7 +515,7 @@ export class VisitorConfig {
      * @returns {VisitorConfig}
      */
     static createFrom($$source = {}) {
-        const $$createField6_0 = $$createType5;
+        const $$createField6_0 = $$createType8;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("local_listeners" in $$parsedSource) {
             $$parsedSource["local_listeners"] = $$createField6_0($$parsedSource["local_listeners"]);
@@ -426,8 +525,8 @@ export class VisitorConfig {
 }
 
 /**
- * VisitorTarget is a named controlled end on the visitor side, with its own
- * token used to pair to that controlled end.
+ * VisitorTarget is a named controlled end on the visitor side, paired by the
+ * controlled end's host ID and pairing token.
  */
 export class VisitorTarget {
     /**
@@ -448,6 +547,13 @@ export class VisitorTarget {
              * @type {string}
              */
             this["name"] = "";
+        }
+        if (!("host_id" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["host_id"] = "";
         }
         if (!("token" in $$source)) {
             /**
@@ -505,7 +611,7 @@ export class VisitorTargets {
      * @returns {VisitorTargets}
      */
     static createFrom($$source = {}) {
-        const $$createField0_0 = $$createType7;
+        const $$createField0_0 = $$createType10;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("targets" in $$parsedSource) {
             $$parsedSource["targets"] = $$createField0_0($$parsedSource["targets"]);
@@ -519,7 +625,10 @@ const $$createType0 = protocol$0.Route.createFrom;
 const $$createType1 = $Create.Array($$createType0);
 const $$createType2 = ipc$0.Status.createFrom;
 const $$createType3 = $Create.Nullable($$createType2);
-const $$createType4 = ipc$0.LocalListener.createFrom;
-const $$createType5 = $Create.Array($$createType4);
-const $$createType6 = VisitorTarget.createFrom;
-const $$createType7 = $Create.Array($$createType6);
+const $$createType4 = $Create.Array($Create.Any);
+const $$createType5 = ipc$0.FileTransferStatus.createFrom;
+const $$createType6 = $Create.Nullable($$createType5);
+const $$createType7 = ipc$0.LocalListener.createFrom;
+const $$createType8 = $Create.Array($$createType7);
+const $$createType9 = VisitorTarget.createFrom;
+const $$createType10 = $Create.Array($$createType9);

@@ -63,6 +63,31 @@ func Relay(a, b net.Conn, idle time.Duration) (aToB, bToA int64) {
 	return
 }
 
+// RelayFileTransfer relays a file stream and closes the opposite side when
+// either direction ends. yamux streams do not implement CloseWrite, so this is
+// how a visitor cancellation (client -> server EOF) reaches the agent and
+// unblocks its pending file read so it can discard the partial temp file.
+func RelayFileTransfer(a, b net.Conn, idle time.Duration) (aToB, bToA int64) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		bp := bufPool.Get().(*[]byte)
+		defer bufPool.Put(bp)
+		aToB, _ = io.CopyBuffer(b, &idleConn{Conn: a, idle: idle}, *bp)
+		_ = b.Close()
+	}()
+	go func() {
+		defer wg.Done()
+		bp := bufPool.Get().(*[]byte)
+		defer bufPool.Put(bp)
+		bToA, _ = io.CopyBuffer(a, &idleConn{Conn: b, idle: idle}, *bp)
+		_ = a.Close()
+	}()
+	wg.Wait()
+	return
+}
+
 // IdleTimeout selects a sensible idle timeout by protocol/port.
 func IdleTimeout(proto string, port uint16) time.Duration {
 	switch proto {

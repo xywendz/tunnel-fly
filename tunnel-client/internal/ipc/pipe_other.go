@@ -9,9 +9,9 @@ import (
 
 type pipeConn struct{}
 
-func (pipeConn) Close() error                   { return nil }
-func (pipeConn) writeJSON(any) error            { return fmt.Errorf("visitor IPC is Windows-only") }
-func (pipeConn) readJSON(any) error             { return fmt.Errorf("visitor IPC is Windows-only") }
+func (pipeConn) Close() error        { return nil }
+func (pipeConn) writeJSON(any) error { return fmt.Errorf("visitor IPC is Windows-only") }
+func (pipeConn) readJSON(any) error  { return fmt.Errorf("visitor IPC is Windows-only") }
 
 // Dial is only available on Windows, where the privileged visitor service runs.
 func Dial() (*Client, error) {
@@ -22,7 +22,7 @@ func Dial() (*Client, error) {
 func IsTransientPipeError(error) bool { return false }
 
 // Serve is only available on Windows.
-func Serve(handler func(Request) Response, stop <-chan struct{}, logger *slog.Logger) error {
+func Serve(handler func(Request, FileOpener) Response, stop <-chan struct{}, logger *slog.Logger) error {
 	<-stop
 	return nil
 }

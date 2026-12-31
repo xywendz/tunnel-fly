@@ -5,8 +5,10 @@ package ipc
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +16,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func startTestPipe(t *testing.T, handler func(Request) Response, logger *slog.Logger) string {
+func startTestPipe(t *testing.T, handler func(Request, FileOpener) Response, logger *slog.Logger) string {
 	t.Helper()
 	name := fmt.Sprintf(`\\.\pipe\tunnel-fly-ipc-test-%d-%d`, os.Getpid(), time.Now().UnixNano())
 	stop := make(chan struct{})
@@ -50,7 +52,7 @@ func startTestPipe(t *testing.T, handler func(Request) Response, logger *slog.Lo
 func TestServeImpersonatesAfterReadingFirstRequest(t *testing.T) {
 	var warnings bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&warnings, nil))
-	name := startTestPipe(t, func(req Request) Response {
+	name := startTestPipe(t, func(req Request, _ FileOpener) Response {
 		return Response{OK: true, Message: "action:" + req.Action}
 	}, logger)
 
@@ -98,5 +100,37 @@ func TestPipeConnReadFrameBounded(t *testing.T) {
 	}()
 	if _, err := conn.readFrame(); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected oversized frame error, got %v", err)
+	}
+}
+
+func TestServeFileOpenerUsesCallerToken(t *testing.T) {
+	sample := filepath.Join(t.TempDir(), "sample.txt")
+	if err := os.WriteFile(sample, []byte("hello-from-user"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	name := startTestPipe(t, func(req Request, openFile FileOpener) Response {
+		f, err := openFile(req.Path)
+		if err != nil {
+			return Response{OK: false, Message: err.Error()}
+		}
+		defer f.Close()
+		b, err := io.ReadAll(f)
+		if err != nil {
+			return Response{OK: false, Message: err.Error()}
+		}
+		return Response{OK: true, Message: string(b)}
+	}, slog.Default())
+
+	c, err := dial(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	resp, err := c.Call(Request{Action: "send_file", Path: sample})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || resp.Message != "hello-from-user" {
+		t.Fatalf("open as caller failed: %+v", resp)
 	}
 }

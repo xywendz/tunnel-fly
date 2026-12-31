@@ -33,28 +33,35 @@ type LoginResult struct {
 }
 
 // ControlledEnd is the single controlled-end agent running on this client.
-// Only name/token are required to run; routes are optional and reported to the
-// server, which then dispatches them to the visitor.
+// Only name/host_id/token are needed to run; routes are optional and reported
+// to the server, which then dispatches them to the visitor. HostID and Token
+// are generated automatically on first start when empty.
 type ControlledEnd struct {
-	Name   string           `json:"name"`
-	Token  string           `json:"token"`
-	Routes []protocol.Route `json:"routes"`
+	Name       string           `json:"name"`
+	HostID     string           `json:"host_id"`
+	Token      string           `json:"token"`
+	ReceiveDir string           `json:"receive_dir"`
+	Routes     []protocol.Route `json:"routes"`
 }
 
 // ControlledEndStatus is the runtime status of the local controlled-end agent.
 type ControlledEndStatus struct {
-	Running  bool   `json:"running"`
-	ClientID uint32 `json:"client_id"`
-	Detail   string `json:"detail"`
-	Error    string `json:"error,omitempty"`
+	Running    bool   `json:"running"`
+	ClientID   uint32 `json:"client_id"`
+	HostID     string `json:"host_id"`
+	Token      string `json:"token"`
+	ReceiveDir string `json:"receive_dir"`
+	Detail     string `json:"detail"`
+	Error      string `json:"error,omitempty"`
 }
 
-// VisitorTarget is a named controlled end on the visitor side, with its own
-// token used to pair to that controlled end.
+// VisitorTarget is a named controlled end on the visitor side, paired by the
+// controlled end's host ID and pairing token.
 type VisitorTarget struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Token string `json:"token"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	HostID string `json:"host_id"`
+	Token  string `json:"token"`
 }
 
 // VisitorTargets holds all visitor-side controlled ends and the currently
@@ -88,11 +95,19 @@ type RuntimeStatus struct {
 
 // ServiceResult is the response type returned by Visitor IPC calls.
 type ServiceResult struct {
-	OK      bool             `json:"ok"`
-	Message string           `json:"message"`
-	Status  *ipc.Status      `json:"status,omitempty"`
-	Routes  []protocol.Route `json:"routes,omitempty"`
-	Logs    []string         `json:"logs,omitempty"`
+	OK       bool                    `json:"ok"`
+	Message  string                  `json:"message"`
+	Status   *ipc.Status             `json:"status,omitempty"`
+	Routes   []protocol.Route        `json:"routes,omitempty"`
+	Logs     []string                `json:"logs,omitempty"`
+	Transfer *ipc.FileTransferStatus `json:"transfer,omitempty"`
+}
+
+// SelectedFile is the local file chosen in the native open-file dialog.
+type SelectedFile struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+	Size int64  `json:"size"`
 }
 
 func defaultSystemConfig() SystemConfig {

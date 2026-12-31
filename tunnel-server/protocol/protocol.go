@@ -14,48 +14,56 @@ import (
 )
 
 const (
-	Magic      uint32 = 0x54554E4C // "TUNL"
-	Version    uint8  = 1
-	HeaderSize        = 64
-	ErrFrameSize      = 8
-	MaxControlFrame   = 1 << 20 // 1 MiB
+	Magic           uint32 = 0x54554E4C // "TUNL"
+	Version         uint8  = 1
+	HeaderSize             = 64
+	ErrFrameSize           = 8
+	MaxControlFrame        = 1 << 20 // 1 MiB
 )
 
 type Protocol uint8
 
 const (
-	ProtoHTTP        Protocol = 1
-	ProtoSSH         Protocol = 2
-	ProtoReservedFTP Protocol = 3 // reserved, FTP not supported in this release
-	ProtoVNC         Protocol = 4
-	ProtoRawTCP      Protocol = 5
+	ProtoHTTP            Protocol = 1
+	ProtoSSH             Protocol = 2
+	ProtoReservedFTP     Protocol = 3 // reserved, FTP not supported in this release
+	ProtoVNC             Protocol = 4
+	ProtoRawTCP          Protocol = 5
 	ProtoReservedFTPData Protocol = 6
+	ProtoFileTransfer    Protocol = 7 // visitor -> agent file push (not FTP)
 )
 
 type Flags uint8
 
 const (
-	FlagIPv6       Flags = 0x01
-	FlagSrcChecked Flags = 0x02
-	FlagRouteMode  Flags = 0x04 // host traffic proxy / CIDR route mode
+	FlagIPv6         Flags = 0x01
+	FlagSrcChecked   Flags = 0x02
+	FlagRouteMode    Flags = 0x04 // host traffic proxy / CIDR route mode
+	FlagFileTransfer Flags = 0x08 // visitor -> agent file push
 )
 
 // Error codes shared by control plane and error frames.
 const (
-	ErrAuthFailed      uint32 = 1001
-	ErrSessionExpired  uint32 = 1002
-	ErrTokenInvalid    uint32 = 2001
-	ErrClientOffline   uint32 = 2002
-	ErrServiceDisabled uint32 = 3001
+	ErrAuthFailed       uint32 = 1001
+	ErrSessionExpired   uint32 = 1002
+	ErrTokenInvalid     uint32 = 2001
+	ErrClientOffline    uint32 = 2002
+	ErrServiceDisabled  uint32 = 3001
 	ErrTargetNotAllowed uint32 = 3002
-	ErrProtoMismatch   uint32 = 3003
-	ErrSourceBlocked   uint32 = 3004
-	ErrQuotaExceeded   uint32 = 3005
-	ErrBandwidthLimit  uint32 = 3006
-	ErrRouteNotAllowed uint32 = 3007
-	ErrRouteConflict   uint32 = 3008
-	ErrDialFailed      uint32 = 4001
-	ErrInternal        uint32 = 9001
+	ErrProtoMismatch    uint32 = 3003
+	ErrSourceBlocked    uint32 = 3004
+	ErrQuotaExceeded    uint32 = 3005
+	ErrBandwidthLimit   uint32 = 3006
+	ErrRouteNotAllowed  uint32 = 3007
+	ErrRouteConflict    uint32 = 3008
+	ErrDialFailed       uint32 = 4001
+	ErrFileDisabled     uint32 = 5001
+	ErrFileNameInvalid  uint32 = 5002
+	ErrFileTooLarge     uint32 = 5003
+	ErrFileChecksum     uint32 = 5004
+	ErrFileIO           uint32 = 5005
+	ErrFileCancelled    uint32 = 5006
+	ErrInternal         uint32 = 9001
 )
 
 func ErrorMessage(code uint32) string {
@@ -86,6 +94,18 @@ func ErrorMessage(code uint32) string {
 		return "visitor route conflicts with local network"
 	case ErrDialFailed:
 		return "local target unreachable"
+	case ErrFileDisabled:
+		return "file transfer disabled on controlled end"
+	case ErrFileNameInvalid:
+		return "invalid file name"
+	case ErrFileTooLarge:
+		return "file exceeds size limit"
+	case ErrFileChecksum:
+		return "file checksum mismatch"
+	case ErrFileIO:
+		return "file read/write failed"
+	case ErrFileCancelled:
+		return "file transfer cancelled"
 	default:
 		return "internal error"
 	}
@@ -109,6 +129,8 @@ type StreamHeader struct {
 }
 
 func (h *StreamHeader) IsRouteMode() bool { return h.Flags&FlagRouteMode != 0 }
+
+func (h *StreamHeader) IsFileTransfer() bool { return h.Flags&FlagFileTransfer != 0 }
 
 func (h *StreamHeader) SourceAddr() netip.Addr {
 	return netip.AddrFrom16(h.SrcIP).Unmap()
@@ -267,27 +289,34 @@ func ReadErrorFrame(r io.Reader) (uint32, error) {
 type Message struct {
 	Type string `json:"type"`
 	// Common fields
-	ClientID            uint32     `json:"client_id,omitempty"`
-	ServerVersion       string     `json:"server_version,omitempty"`
-	HeartbeatIntervalMs int64      `json:"heartbeat_interval_ms,omitempty"`
-	PublicHost          string     `json:"public_host,omitempty"`
-	TimestampMs         int64      `json:"timestamp_ms,omitempty"`
-	Version             int64      `json:"version,omitempty"`
-	Code                uint32     `json:"code,omitempty"`
-	Message             string     `json:"message,omitempty"`
-	Services            []Service  `json:"services,omitempty"`
-	Results             []Result   `json:"results,omitempty"`
-	Routes              []Route    `json:"routes,omitempty"`
-	Rules               []Rule     `json:"rules,omitempty"`
-	TokenHash           string     `json:"token_hash,omitempty"`
-	TunMTU              int        `json:"tun_mtu,omitempty"`
-	ClientVersion       string     `json:"client_version,omitempty"`
-	RouteVersion        int64      `json:"route_version,omitempty"`
-	RequestID           uint64     `json:"request_id,omitempty"`
-	BytesIn             int64      `json:"bytes_in,omitempty"`
-	BytesOut            int64      `json:"bytes_out,omitempty"`
-	DurationMs          int64      `json:"duration_ms,omitempty"`
-	ErrCode             uint32     `json:"err_code,omitempty"`
+	ClientID            uint32    `json:"client_id,omitempty"`
+	ServerVersion       string    `json:"server_version,omitempty"`
+	HeartbeatIntervalMs int64     `json:"heartbeat_interval_ms,omitempty"`
+	PublicHost          string    `json:"public_host,omitempty"`
+	TimestampMs         int64     `json:"timestamp_ms,omitempty"`
+	Version             int64     `json:"version,omitempty"`
+	Code                uint32    `json:"code,omitempty"`
+	Message             string    `json:"message,omitempty"`
+	Services            []Service `json:"services,omitempty"`
+	Results             []Result  `json:"results,omitempty"`
+	Routes              []Route   `json:"routes,omitempty"`
+	Rules               []Rule    `json:"rules,omitempty"`
+	TokenHash           string    `json:"token_hash,omitempty"`
+	TunMTU              int       `json:"tun_mtu,omitempty"`
+	ClientVersion       string    `json:"client_version,omitempty"`
+	RouteVersion        int64     `json:"route_version,omitempty"`
+	RequestID           uint64    `json:"request_id,omitempty"`
+	BytesIn             int64     `json:"bytes_in,omitempty"`
+	BytesOut            int64     `json:"bytes_out,omitempty"`
+	DurationMs          int64     `json:"duration_ms,omitempty"`
+	ErrCode             uint32    `json:"err_code,omitempty"`
+	// File transfer control frames (FILE_OFFER / FILE_ACCEPT / FILE_REJECT /
+	// FILE_COMPLETE / FILE_RESULT).
+	TransferID string `json:"transfer_id,omitempty"`
+	FileName   string `json:"file_name,omitempty"`
+	FileSize   int64  `json:"file_size,omitempty"`
+	SHA256     string `json:"sha256,omitempty"`
+	SavedPath  string `json:"saved_path,omitempty"`
 }
 
 type Service struct {

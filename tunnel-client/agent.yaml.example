@@ -1,12 +1,14 @@
-# 系统级配置：服务端地址与登录用户
+# 被控端配置：配置服务端地址与配对 token 即可运行。
+# 主机ID（host_id）由 Agent 首次启动时自动生成并持久化到 state_file，启动时打印到控制台日志，
+# 并上报服务端登记；管理端「客户端」页可查看主机ID与配对 token。
 server:
   address: "wss://tunnel.example.com:443"
-auth:
-  username: "ops"
-  password: "${TUNNEL_PASSWORD}"
-  token: "${TUNNEL_TOKEN}"
 client:
   name: "kylin-workstation-01"
+  token: "tkn_replace_with_a_random_secret"   # 必填：未配置 token 时启动报错；不限制格式与长度（建议高熵随机串）
+  # 以下两项通常留空；显式填写 host_id 时以配置为准（不读写状态文件）。
+  # host_id: "HOST-1A2B-3C4D-5E6F-7A8B"
+  # state_file: "/var/lib/tunnel-fly/agent-state.json"
   heartbeat_interval: 15s
   reconnect_min: 1s
   reconnect_max: 30s
@@ -19,6 +21,13 @@ routes:
     port_policy: allow
     ports: "22,80,443,8080,3389"
     enabled: true
+
+# 访问端（客户端）向本机推送文件时的接收配置。
+# Windows 桌面端未配置 receive_dir 时默认保存到 %USERPROFILE%\Downloads\TunnelFly。
+file_transfer:
+  enabled: true
+  receive_dir: "/var/lib/tunnel-fly/received"
+  max_file_size: 4294967296   # 单文件上限（字节），默认 4 GiB
 
 # 可选：暴露单服务端口映射（非必需）
 # services:

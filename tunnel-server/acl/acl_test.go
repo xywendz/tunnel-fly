@@ -119,3 +119,31 @@ func TestRouteInheritedWithoutExplicitACL(t *testing.T) {
 		t.Fatalf("expected route port policy to still apply: %+v", d)
 	}
 }
+
+func TestFileTransferAuthorizedByValidTokenWithoutRoute(t *testing.T) {
+	e, _, _, _, clientID := setup(t)
+	tkn, _ := e.store.TokenByID(1)
+	req := Request{
+		UserID: 1, TokenHash: tkn.SecretHash, ClientID: clientID,
+		FileTransfer: true, Protocol: protocol.ProtoFileTransfer,
+		SrcIP: netip.MustParseAddr("198.18.0.2"),
+	}
+	if d := e.Authorize(req); !d.Allow {
+		t.Fatalf("expected file transfer allow with valid token: %+v", d)
+	}
+	bad := req
+	bad.TokenHash = "wrong"
+	if d := e.Authorize(bad); d.Allow || d.Code != protocol.ErrTokenInvalid {
+		t.Fatalf("expected token denial: %+v", d)
+	}
+	wrongProto := req
+	wrongProto.Protocol = protocol.ProtoRawTCP
+	if d := e.Authorize(wrongProto); d.Allow || d.Code != protocol.ErrProtoMismatch {
+		t.Fatalf("expected protocol denial: %+v", d)
+	}
+	noFlag := req
+	noFlag.FileTransfer = false
+	if d := e.Authorize(noFlag); d.Allow || d.Code != protocol.ErrProtoMismatch {
+		t.Fatalf("expected missing-flag denial: %+v", d)
+	}
+}

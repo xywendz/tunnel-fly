@@ -16,6 +16,7 @@ export interface User {
 export interface Client {
   id: number
   user_id: number
+  host_id: string
   name: string
   os: string
   arch: string
@@ -25,6 +26,13 @@ export interface Client {
   last_seen: { Time: string; Valid: boolean } | null
   last_ip: string
   created_at: string
+}
+
+export interface ClientToken {
+  client_id: number
+  name: string
+  host_id: string
+  token: string
 }
 
 export interface VisitorSession {
@@ -197,6 +205,8 @@ export const api = {
     requestList<Service>('GET', `/api/v1/clients/${id}/services`),
   clientRoutes: (id: number) =>
     requestList<Route>('GET', `/api/v1/clients/${id}/routes`),
+  clientToken: (id: number) =>
+    request<ClientToken>('GET', `/api/v1/clients/${id}/token`),
   visitors: () => requestList<VisitorSession>('GET', '/api/v1/visitors'),
   disconnectVisitor: (id: string) =>
     request<null>('POST', `/api/v1/visitors/${encodeURIComponent(id)}/disconnect`),

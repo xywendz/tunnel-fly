@@ -2,14 +2,18 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,13 +28,13 @@ import (
 	"testing"
 	"time"
 
+	"golang.zx2c4.com/wireguard/tun"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"golang.zx2c4.com/wireguard/tun"
 
 	"tunnel-client/internal/agent"
 	"tunnel-client/internal/protocol"
@@ -213,12 +217,19 @@ func (f *fakeTUN) Write(bufs [][]byte, _ int) (int, error) {
 	}
 	return len(bufs), nil
 }
-func (f *fakeTUN) Close() error { select { case <-f.closed: default: close(f.closed) }; return nil }
-func (f *fakeTUN) Name() (string, error)                  { return "tun-test", nil }
-func (f *fakeTUN) File() *os.File                         { return nil }
-func (f *fakeTUN) Events() <-chan tun.Event               { return nil }
-func (f *fakeTUN) MTU() (int, error)                      { return 1420, nil }
-func (f *fakeTUN) BatchSize() int                         { return 1 }
+func (f *fakeTUN) Close() error {
+	select {
+	case <-f.closed:
+	default:
+		close(f.closed)
+	}
+	return nil
+}
+func (f *fakeTUN) Name() (string, error)    { return "tun-test", nil }
+func (f *fakeTUN) File() *os.File           { return nil }
+func (f *fakeTUN) Events() <-chan tun.Event { return nil }
+func (f *fakeTUN) MTU() (int, error)        { return 1420, nil }
+func (f *fakeTUN) BatchSize() int           { return 1 }
 
 var _ tun.Device = (*fakeTUN)(nil)
 
@@ -230,17 +241,17 @@ func TestEndToEndPublicPortAndHostProxy(t *testing.T) {
 	}))
 	adminToken := login["access_token"].(string)
 
-	// The Agent chooses its own pairing token and reports it on login; no
-	// admin-issued token is needed.
+	// The Agent only needs the server address; host_id + token are generated
+	// and reported by the agent itself (here pinned for test determinism).
+	rawHost := "HOST-E2E1-0001-0002-0003"
 	rawToken := "tkn_e2e_agent_self_reported"
 
 	targetIP, targetPort := makeTargetServer(t)
 	agentCfg := &agent.Config{}
 	agentCfg.Server.Address = base
 	agentCfg.Server.CACert = certFile
-	agentCfg.Auth.Username = "admin"
-	agentCfg.Auth.Password = "test-password-123"
-	agentCfg.Auth.Token = rawToken
+	agentCfg.Client.HostID = rawHost
+	agentCfg.Client.Token = rawToken
 	agentCfg.Client.Name = "e2e-agent"
 	agentCfg.Services = []protocol.Service{
 		{Name: "web", Protocol: "http", LocalIP: targetIP, LocalPort: targetPort, DesiredPublicPort: 21080, Enabled: true},
@@ -281,6 +292,7 @@ func TestEndToEndPublicPortAndHostProxy(t *testing.T) {
 	t.Setenv("TUNNEL_CA_FILE", certFile)
 	visitorCfg.Auth.Username = "admin"
 	visitorCfg.Auth.Password = "test-password-123"
+	visitorCfg.Auth.HostID = rawHost
 	visitorCfg.Auth.Token = rawToken
 	visitorCfg.Mode = "local_listen"
 	visitorCfg.LocalListeners = []visitor.LocalListener{{
@@ -333,11 +345,11 @@ func TestEndToEndPublicPortAndHostProxy(t *testing.T) {
 
 // tcpPacketClient drives a minimal TCP state machine through gVisor's channel endpoint.
 type tcpPacketClient struct {
-	ep                 *channel.Endpoint
-	out                <-chan []byte
-	src, dst           netip.Addr
-	sport, dport       uint16
-	seq, ack           uint32
+	ep           *channel.Endpoint
+	out          <-chan []byte
+	src, dst     netip.Addr
+	sport, dport uint16
+	seq, ack     uint32
 }
 
 func (c *tcpPacketClient) send(flags header.TCPFlags, payload []byte) {
@@ -427,27 +439,28 @@ func (c *tcpPacketClient) exchange(req []byte, timeout time.Duration) (string, e
 	return "", fmt.Errorf("no response payload, got %q", out.String())
 }
 
-// TestAgentSelfReportedTokenPairing verifies the full self-service pairing
-// model: the Agent reports its own token and appears online in the admin
-// client list; a second Agent with the same token is rejected (first-come,
-// first-served); and any authenticated user can pair to it via visitor login
-// using only that token.
-func TestAgentSelfReportedTokenPairing(t *testing.T) {
+// TestAgentHostIdentityAndTokenPairing verifies the host-id + token pairing
+// model: an agent only needs the server address and its own host identity; the
+// same token string on different hosts is allowed; the same host with a
+// different token is rejected; admins can view the pairing token; and visitors
+// pair using host_id + token.
+func TestAgentHostIdentityAndTokenPairing(t *testing.T) {
 	s, certFile, root := startServer(t)
 	base := "https://" + s.Addr()
 	login := dataMap(t, apiCall(t, root, "POST", base+"/api/v1/auth/login", "", map[string]string{
 		"username": "admin", "password": "test-password-123",
 	}))
 	adminToken := login["access_token"].(string)
+	hostA := "HOST-E2E1-AAAA-BBBB-CCCC"
+	hostB := "HOST-E2E2-DDDD-EEEE-FFFF"
 	rawToken := "tkn_gui_self_reported_1"
 
-	newAgent := func(name, token string) *agent.Agent {
+	newAgent := func(name, hostID, token string) *agent.Agent {
 		cfg := &agent.Config{}
 		cfg.Server.Address = base
 		cfg.Server.CACert = certFile
-		cfg.Auth.Username = "admin"
-		cfg.Auth.Password = "test-password-123"
-		cfg.Auth.Token = token
+		cfg.Client.HostID = hostID
+		cfg.Client.Token = token
 		cfg.Client.Name = name
 		a, err := agent.New(cfg)
 		if err != nil {
@@ -456,8 +469,8 @@ func TestAgentSelfReportedTokenPairing(t *testing.T) {
 		return a
 	}
 
-	// Agent reports its own token: connected and visible in /api/v1/clients.
-	good := newAgent("gui-agent", rawToken)
+	// Agent reports host id + token: connected and visible in /api/v1/clients.
+	good := newAgent("gui-agent", hostA, rawToken)
 	good.Start()
 	defer good.Stop()
 	if err := good.WaitConnected(8 * time.Second); err != nil {
@@ -471,29 +484,82 @@ func TestAgentSelfReportedTokenPairing(t *testing.T) {
 		}
 		c := list[0].(map[string]any)
 		tid, ok := c["token_id"].(map[string]any)
-		return c["name"] == "gui-agent" && c["status"] == "online" && ok && tid["Valid"] == true
+		return c["name"] == "gui-agent" && c["host_id"] == hostA && c["status"] == "online" && ok && tid["Valid"] == true
 	})
+	clientA := good.ClientID()
 
-	// Duplicate token from another client is rejected (first-come-first-served).
-	dup := newAgent("gui-agent-2", rawToken)
-	dup.Start()
-	defer dup.Stop()
-	if err := dup.WaitConnected(6 * time.Second); err == nil || !strings.Contains(err.Error(), "占用") {
-		t.Fatalf("expected duplicate token rejection, got: %v", err)
+	// Admin views the plaintext token; the audit trail records the access.
+	tokResp := dataMap(t, apiCall(t, root, "GET", fmt.Sprintf("%s/api/v1/clients/%d/token", base, clientA), adminToken, nil))
+	if tokResp["token"] != rawToken || tokResp["host_id"] != hostA {
+		t.Fatalf("token view mismatch: %+v", tokResp)
+	}
+	audit := apiCall(t, root, "GET", base+"/api/v1/audit?limit=50", adminToken, nil)
+	auditJSON, _ := json.Marshal(audit)
+	if !strings.Contains(string(auditJSON), "view_token") {
+		t.Fatalf("audit missing view_token: %s", auditJSON)
 	}
 
-	// Another authenticated user can visit the same controlled end with the token.
+	// Same host + same token is idempotent: reconnecting reuses the same client.
+	good.Stop()
+	again := newAgent("gui-agent-renamed", hostA, rawToken)
+	again.Start()
+	defer again.Stop()
+	if err := again.WaitConnected(8 * time.Second); err != nil {
+		t.Fatalf("reconnect with same identity failed: %v", err)
+	}
+	if again.ClientID() != clientA {
+		t.Fatalf("same host+token created new client: %d vs %d", again.ClientID(), clientA)
+	}
+
+	// Same token string on another host is accepted (host id scopes the token).
+	other := newAgent("gui-agent-2", hostB, rawToken)
+	other.Start()
+	defer other.Stop()
+	if err := other.WaitConnected(8 * time.Second); err != nil {
+		t.Fatalf("same token on another host rejected: %v", err)
+	}
+	if other.ClientID() == clientA {
+		t.Fatalf("different host reused client %d", clientA)
+	}
+
+	// Same host with a different token is rejected.
+	conflict := newAgent("gui-agent-conflict", hostA, "tkn_another_token_999")
+	conflict.Start()
+	defer conflict.Stop()
+	if err := conflict.WaitConnected(6 * time.Second); err == nil || !strings.Contains(err.Error(), "占用") {
+		t.Fatalf("expected host/token conflict rejection, got: %v", err)
+	}
+
+	// A normal user cannot view the token, but can pair with host_id + token.
 	apiCall(t, root, "POST", base+"/api/v1/users", adminToken, map[string]any{
 		"username": "alice", "password": "otherpass123", "role": "user",
 	})
 	alice := dataMap(t, apiCall(t, root, "POST", base+"/api/v1/auth/login", "", map[string]string{
 		"username": "alice", "password": "otherpass123",
 	}))
-	vis := dataMap(t, apiCall(t, root, "POST", base+"/api/v1/visitor/login", alice["access_token"].(string), map[string]any{
-		"username": "alice", "password": "otherpass123", "token": rawToken,
+	aliceToken := alice["access_token"].(string)
+	if resp := apiCall(t, root, "GET", fmt.Sprintf("%s/api/v1/clients/%d/token", base, clientA), aliceToken, nil); resp["code"] == float64(0) {
+		t.Fatalf("non-admin user could view token: %+v", resp)
+	}
+	vis := dataMap(t, apiCall(t, root, "POST", base+"/api/v1/visitor/login", aliceToken, map[string]any{
+		"username": "alice", "password": "otherpass123", "host_id": hostA, "token": rawToken,
 	}))
-	if uint32(vis["client_id"].(float64)) != good.ClientID() {
+	if uint32(vis["client_id"].(float64)) != clientA || vis["host_id"] != hostA {
 		t.Fatalf("visitor paired to wrong client: %+v", vis)
+	}
+	// Wrong token for a valid host is rejected.
+	bad := apiCall(t, root, "POST", base+"/api/v1/visitor/login", aliceToken, map[string]any{
+		"username": "alice", "password": "otherpass123", "host_id": hostA, "token": "tkn_wrong_token_000",
+	})
+	if bad["code"] != float64(protocol.ErrTokenInvalid) {
+		t.Fatalf("expected invalid token error, got %+v", bad)
+	}
+	// Missing host_id is rejected.
+	missing := apiCall(t, root, "POST", base+"/api/v1/visitor/login", aliceToken, map[string]any{
+		"username": "alice", "password": "otherpass123", "token": rawToken,
+	})
+	if missing["code"] != float64(protocol.ErrTokenInvalid) {
+		t.Fatalf("expected invalid host error, got %+v", missing)
 	}
 }
 
@@ -528,15 +594,15 @@ func TestHeartbeatAndAutoReconnectAfterDrop(t *testing.T) {
 		"username": "admin", "password": "test-password-123",
 	}))
 	adminToken := login["access_token"].(string)
+	rawHost := "HOST-E2E3-0001-0002-0003"
 	rawToken := "tkn_e2e_reconnect"
 
 	targetIP, targetPort := makeTargetServer(t)
 	agentCfg := &agent.Config{}
 	agentCfg.Server.Address = base
 	agentCfg.Server.CACert = certFile
-	agentCfg.Auth.Username = "admin"
-	agentCfg.Auth.Password = "test-password-123"
-	agentCfg.Auth.Token = rawToken
+	agentCfg.Client.HostID = rawHost
+	agentCfg.Client.Token = rawToken
 	agentCfg.Client.Name = "reconnect-agent"
 	agentCfg.Client.HeartbeatInterval = hb
 	agentCfg.Client.ReconnectMin = 100 * time.Millisecond
@@ -560,6 +626,7 @@ func TestHeartbeatAndAutoReconnectAfterDrop(t *testing.T) {
 	t.Setenv("TUNNEL_CA_FILE", certFile)
 	visitorCfg.Auth.Username = "admin"
 	visitorCfg.Auth.Password = "test-password-123"
+	visitorCfg.Auth.HostID = rawHost
 	visitorCfg.Auth.Token = rawToken
 	visitorCfg.Mode = "local_listen"
 	visitorCfg.HeartbeatInterval = hb
@@ -637,6 +704,7 @@ func TestVisitorStatusTracksAgentOffline(t *testing.T) {
 		"username": "admin", "password": "test-password-123",
 	}))
 	adminToken := login["access_token"].(string)
+	rawHost := "HOST-E2E4-0001-0002-0003"
 	rawToken := "tkn_e2e_offline_status"
 
 	targetIP, targetPort := makeTargetServer(t)
@@ -644,9 +712,8 @@ func TestVisitorStatusTracksAgentOffline(t *testing.T) {
 		cfg := &agent.Config{}
 		cfg.Server.Address = base
 		cfg.Server.CACert = certFile
-		cfg.Auth.Username = "admin"
-		cfg.Auth.Password = "test-password-123"
-		cfg.Auth.Token = rawToken
+		cfg.Client.HostID = rawHost
+		cfg.Client.Token = rawToken
 		cfg.Client.Name = "offline-status-agent"
 		cfg.Client.HeartbeatInterval = hb
 		cfg.Client.ReconnectMin = 100 * time.Millisecond
@@ -668,6 +735,7 @@ func TestVisitorStatusTracksAgentOffline(t *testing.T) {
 	t.Setenv("TUNNEL_CA_FILE", certFile)
 	visitorCfg.Auth.Username = "admin"
 	visitorCfg.Auth.Password = "test-password-123"
+	visitorCfg.Auth.HostID = rawHost
 	visitorCfg.Auth.Token = rawToken
 	visitorCfg.Mode = "local_listen"
 	visitorCfg.HeartbeatInterval = hb
@@ -688,7 +756,7 @@ func TestVisitorStatusTracksAgentOffline(t *testing.T) {
 	a.Stop()
 	waitFor(t, 8*time.Second, func() bool { return !v.Connected() })
 	resp := apiCall(t, root, "POST", base+"/api/v1/visitor/login", adminToken, map[string]any{
-		"username": "admin", "password": "test-password-123", "token": rawToken,
+		"username": "admin", "password": "test-password-123", "host_id": rawHost, "token": rawToken,
 	})
 	if resp["code"] != float64(protocol.ErrClientOffline) {
 		t.Fatalf("expected ErrClientOffline while agent is offline, got %+v", resp)
@@ -801,6 +869,7 @@ func TestHalfOpenAgentTriggersVisitorReconnect(t *testing.T) {
 		"username": "admin", "password": "test-password-123",
 	}))
 	adminToken := login["access_token"].(string)
+	rawHost := "HOST-E2E5-0001-0002-0003"
 	rawToken := "tkn_e2e_half_open"
 	targetIP, targetPort := makeTargetServer(t)
 
@@ -808,9 +877,8 @@ func TestHalfOpenAgentTriggersVisitorReconnect(t *testing.T) {
 	agentCfg := &agent.Config{}
 	agentCfg.Server.Address = "https://" + proxy.addr()
 	agentCfg.Server.CACert = certFile
-	agentCfg.Auth.Username = "admin"
-	agentCfg.Auth.Password = "test-password-123"
-	agentCfg.Auth.Token = rawToken
+	agentCfg.Client.HostID = rawHost
+	agentCfg.Client.Token = rawToken
 	agentCfg.Client.Name = "half-open-agent"
 	agentCfg.Client.HeartbeatInterval = hb
 	agentCfg.Client.ReconnectMin = 200 * time.Millisecond
@@ -832,6 +900,7 @@ func TestHalfOpenAgentTriggersVisitorReconnect(t *testing.T) {
 	t.Setenv("TUNNEL_CA_FILE", certFile)
 	visitorCfg.Auth.Username = "admin"
 	visitorCfg.Auth.Password = "test-password-123"
+	visitorCfg.Auth.HostID = rawHost
 	visitorCfg.Auth.Token = rawToken
 	visitorCfg.Mode = "local_listen"
 	visitorCfg.HeartbeatInterval = hb
@@ -889,4 +958,210 @@ func TestHalfOpenAgentTriggersVisitorReconnect(t *testing.T) {
 	if err != nil || body != "HELLO-FROM-INTRANET" {
 		t.Fatalf("traffic after automatic recovery failed: body=%q err=%v", body, err)
 	}
+}
+
+// TestVisitorToAgentFileTransfer covers the full visitor -> server -> agent
+// file push: multi-chunk streaming, SHA-256 verification, non-overwriting
+// collision names, safe filename sanitization and the agent size limit.
+func TestVisitorToAgentFileTransfer(t *testing.T) {
+	s, certFile, _ := startServer(t)
+	base := "https://" + s.Addr()
+	rawHost := "HOST-E2E6-0001-0002-0003"
+	rawToken := "tkn_e2e_file_transfer"
+	recvDir := filepath.Join(t.TempDir(), "received")
+
+	agentCfg := &agent.Config{}
+	agentCfg.Server.Address = base
+	agentCfg.Server.CACert = certFile
+	agentCfg.Client.HostID = rawHost
+	agentCfg.Client.Token = rawToken
+	agentCfg.Client.Name = "e2e-file-agent"
+	agentCfg.FileTransfer.ReceiveDir = recvDir
+	agentCfg.FileTransfer.MaxFileSize = 4 << 20
+	a, err := agent.New(agentCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Start()
+	defer a.Stop()
+	waitFor(t, 10*time.Second, func() bool { return a.ClientID() != 0 })
+
+	visitorCfg := &visitor.Config{}
+	visitorCfg.Server.Address = base
+	t.Setenv("TUNNEL_CA_FILE", certFile)
+	visitorCfg.Auth.Username = "admin"
+	visitorCfg.Auth.Password = "test-password-123"
+	visitorCfg.Auth.HostID = rawHost
+	visitorCfg.Auth.Token = rawToken
+	visitorCfg.Mode = "local_listen"
+	v, err := visitor.New(visitorCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer v.Stop()
+	waitFor(t, 10*time.Second, v.Connected)
+
+	srcDir := t.TempDir()
+	srcPath := filepath.Join(srcDir, "report 2026.bin")
+	data := make([]byte, 3<<20+123)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantSum := sha256.Sum256(data)
+	wantHex := hex.EncodeToString(wantSum[:])
+
+	var maxSent int64
+	var progressCalls int
+	res, err := v.SendFilePath(context.Background(), srcPath, func(p visitor.FileTransferProgress) {
+		progressCalls++
+		if p.BytesSent > maxSent {
+			maxSent = p.BytesSent
+		}
+		if p.BytesSent < 0 || p.BytesSent > p.FileSize {
+			t.Errorf("progress out of range: %+v", p)
+		}
+	})
+	if err != nil {
+		t.Fatalf("SendFilePath failed: %v", err)
+	}
+	if res.FileName != "report 2026.bin" || res.FileSize != int64(len(data)) || res.SHA256 != wantHex {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	wantPath := filepath.Join(recvDir, "report 2026.bin")
+	if res.SavedPath != wantPath {
+		t.Fatalf("saved path = %q, want %q", res.SavedPath, wantPath)
+	}
+	if maxSent != int64(len(data)) || progressCalls < 2 {
+		t.Fatalf("progress not reported to completion: max=%d calls=%d", maxSent, progressCalls)
+	}
+	got, err := os.ReadFile(wantPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatal("received file content differs from source")
+	}
+
+	// A second file with the same name must not overwrite the first one.
+	res2, err := v.SendFilePath(context.Background(), srcPath, nil)
+	if err != nil {
+		t.Fatalf("second SendFilePath failed: %v", err)
+	}
+	wantPath2 := filepath.Join(recvDir, "report 2026 (1).bin")
+	if res2.SavedPath != wantPath2 {
+		t.Fatalf("collision saved path = %q, want %q", res2.SavedPath, wantPath2)
+	}
+	if got, _ := os.ReadFile(wantPath); !bytes.Equal(got, data) {
+		t.Fatal("existing file was modified by collision transfer")
+	}
+	if got, _ := os.ReadFile(wantPath2); !bytes.Equal(got, data) {
+		t.Fatal("collision copy content differs from source")
+	}
+
+	// Path traversal components must be stripped by the receiver.
+	traversal, err := v.SendFile(context.Background(), bytes.NewReader([]byte("safe")), `..\..\evil.txt`, 4, nil)
+	if err != nil {
+		t.Fatalf("sanitized-name transfer failed: %v", err)
+	}
+	if traversal.SavedPath != filepath.Join(recvDir, "evil.txt") {
+		t.Fatalf("traversal was not contained: %q", traversal.SavedPath)
+	}
+
+	// Oversized files are rejected with ErrFileTooLarge and leave no temp file.
+	tooBig := bytes.Repeat([]byte("x"), int(agentCfg.FileTransfer.MaxFileSize)+1)
+	_, err = v.SendFile(context.Background(), bytes.NewReader(tooBig), "big.bin", int64(len(tooBig)), nil)
+	var fe *visitor.FileTransferError
+	if !errors.As(err, &fe) || fe.Code != protocol.ErrFileTooLarge {
+		t.Fatalf("expected ErrFileTooLarge, got %v", err)
+	}
+
+	// Cancelling mid-transfer must stop the stream and leave no partial file.
+	slow := &slowReader{data: bytes.Repeat([]byte("z"), 2<<20), chunk: 64 << 10, delay: 5 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() {
+		_, sendErr := v.SendFile(ctx, slow, "cancel.bin", int64(len(slow.data)), func(p visitor.FileTransferProgress) {
+			if p.BytesSent > 0 {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+			}
+		})
+		done <- sendErr
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("transfer did not start")
+	}
+	cancel()
+	select {
+	case sendErr := <-done:
+		if !errors.Is(sendErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", sendErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled transfer did not return")
+	}
+
+	entries, err := os.ReadDir(recvDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		entries, err = os.ReadDir(recvDir)
+		if err != nil || len(entries) != 3 {
+			return false
+		}
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".part") || e.Name() == "cancel.bin" {
+				return false
+			}
+		}
+		return true
+	})
+	if len(entries) != 3 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("unexpected receive directory entries: %v", names)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".part") {
+			t.Fatalf("leftover temp file: %s", e.Name())
+		}
+	}
+}
+
+type slowReader struct {
+	data  []byte
+	chunk int
+	delay time.Duration
+}
+
+func (r *slowReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := r.chunk
+	if n > len(p) {
+		n = len(p)
+	}
+	if n > len(r.data) {
+		n = len(r.data)
+	}
+	copy(p, r.data[:n])
+	r.data = r.data[n:]
+	time.Sleep(r.delay)
+	return n, nil
 }

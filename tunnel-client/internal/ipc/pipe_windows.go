@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"runtime"
 	"time"
 	"unsafe"
 
@@ -159,38 +161,58 @@ func impersonateNamedPipeClient(h windows.Handle) error {
 	return nil
 }
 
-// verifyCaller accepts only tokens from the active console (interactive) session.
-// It must be called after the server has read data from the pipe, otherwise
+// verifyCaller accepts only tokens from the active console (interactive) session
+// and returns a duplicate impersonation token for the caller. It must be called
+// after the server has read data from the pipe, otherwise
 // ImpersonateNamedPipeClient fails with ERROR_CANNOT_IMPERSONATE (1368).
-func verifyCaller(h windows.Handle) error {
+func verifyCaller(h windows.Handle) (windows.Token, error) {
 	if err := impersonateNamedPipeClient(h); err != nil {
-		return fmt.Errorf("impersonate named pipe client: %w", err)
+		return 0, fmt.Errorf("impersonate named pipe client: %w", err)
 	}
 	defer func() { _ = windows.RevertToSelf() }()
 	var tok windows.Token
-	if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, false, &tok); err != nil {
-		return fmt.Errorf("open impersonation token: %w", err)
+	if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, false, &tok); err != nil {
+		return 0, fmt.Errorf("open impersonation token: %w", err)
 	}
 	defer tok.Close()
 	var sessionID uint32
 	var ret uint32
 	if err := windows.GetTokenInformation(tok, windows.TokenSessionId, (*byte)(unsafe.Pointer(&sessionID)), 4, &ret); err != nil {
-		return fmt.Errorf("query token session id: %w", err)
+		return 0, fmt.Errorf("query token session id: %w", err)
 	}
 	console := windows.WTSGetActiveConsoleSessionId()
 	if console != 0xFFFFFFFF && sessionID != console {
-		return fmt.Errorf("caller session %d does not match active console session %d", sessionID, console)
+		return 0, fmt.Errorf("caller session %d does not match active console session %d", sessionID, console)
 	}
-	return nil
+	var dup windows.Token
+	if err := windows.DuplicateTokenEx(tok, windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE|windows.TOKEN_IMPERSONATE,
+		nil, windows.SecurityImpersonation, windows.TokenImpersonation, &dup); err != nil {
+		return 0, fmt.Errorf("duplicate caller token: %w", err)
+	}
+	return dup, nil
+}
+
+// openFileAsToken opens path under the caller's impersonation token. The OS
+// thread is locked so Go cannot move the goroutine between SetThreadToken and
+// RevertToSelf. This prevents the LocalSystem service from being used to read
+// files the interactive user cannot access.
+func openFileAsToken(tok windows.Token, path string) (*os.File, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := windows.SetThreadToken(nil, tok); err != nil {
+		return nil, fmt.Errorf("impersonate caller: %w", err)
+	}
+	defer func() { _ = windows.RevertToSelf() }()
+	return os.Open(path)
 }
 
 // Serve listens on the restricted named pipe and dispatches JSON-line requests.
 // Each connection runs in its own goroutine until the client disconnects or stop is closed.
-func Serve(handler func(Request) Response, stop <-chan struct{}, logger *slog.Logger) error {
+func Serve(handler func(Request, FileOpener) Response, stop <-chan struct{}, logger *slog.Logger) error {
 	return serve(PipeName, handler, stop, logger)
 }
 
-func serve(name string, handler func(Request) Response, stop <-chan struct{}, logger *slog.Logger) error {
+func serve(name string, handler func(Request, FileOpener) Response, stop <-chan struct{}, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -249,11 +271,16 @@ func serve(name string, handler func(Request) Response, stop <-chan struct{}, lo
 				}
 				return
 			}
-			if err := verifyCaller(h); err != nil {
+			caller, err := verifyCaller(h)
+			if err != nil {
 				logger.Warn("reject IPC caller", "err", err)
 				return
 			}
-			if err := conn.writeJSON(handler(req)); err != nil {
+			defer caller.Close()
+			openFile := FileOpener(func(path string) (*os.File, error) {
+				return openFileAsToken(caller, path)
+			})
+			if err := conn.writeJSON(handler(req, openFile)); err != nil {
 				return
 			}
 			for {
@@ -261,7 +288,7 @@ func serve(name string, handler func(Request) Response, stop <-chan struct{}, lo
 				if err != nil {
 					return
 				}
-				if err := conn.writeJSON(handler(req)); err != nil {
+				if err := conn.writeJSON(handler(req, openFile)); err != nil {
 					return
 				}
 			}

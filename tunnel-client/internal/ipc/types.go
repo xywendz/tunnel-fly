@@ -4,6 +4,7 @@ package ipc
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"tunnel-client/internal/protocol"
@@ -31,6 +32,7 @@ type LocalListener struct {
 // Config is sent by the GUI to the privileged visitor service on "start".
 type Config struct {
 	ServerAddress    string          `json:"server_address"`
+	HostID           string          `json:"host_id"`
 	Username         string          `json:"username"`
 	Password         string          `json:"password"`
 	Token            string          `json:"token"`
@@ -57,6 +59,9 @@ func (c *Config) ToVisitorConfig() (*visitor.Config, error) {
 	if strings.TrimSpace(c.Username) == "" || strings.TrimSpace(c.Password) == "" {
 		return nil, fmt.Errorf("username and password are required")
 	}
+	if strings.TrimSpace(c.HostID) == "" {
+		return nil, fmt.Errorf("host id is required")
+	}
 	if strings.TrimSpace(c.Token) == "" {
 		return nil, fmt.Errorf("token is required")
 	}
@@ -71,6 +76,7 @@ func (c *Config) ToVisitorConfig() (*visitor.Config, error) {
 		NewStreamsPerSec: c.NewStreamsPerSec,
 	}
 	out.Server.Address = c.ServerAddress
+	out.Auth.HostID = c.HostID
 	out.Auth.Username = c.Username
 	out.Auth.Password = c.Password
 	out.Auth.Token = c.Token
@@ -81,9 +87,30 @@ func (c *Config) ToVisitorConfig() (*visitor.Config, error) {
 }
 
 type Request struct {
-	Action string  `json:"action"`
-	Config *Config `json:"config,omitempty"`
-	Since  uint64  `json:"since,omitempty"` // log cursor for incremental forwarding
+	Action     string  `json:"action"`
+	Config     *Config `json:"config,omitempty"`
+	Since      uint64  `json:"since,omitempty"` // log cursor for incremental forwarding
+	Path       string  `json:"path,omitempty"`  // send_file: local file chosen by the user
+	TransferID string  `json:"transfer_id,omitempty"`
+}
+
+// FileOpener opens a local file using the named-pipe caller's identity rather
+// than the LocalSystem service account, so send_file cannot read files the
+// interactive user is not allowed to read.
+type FileOpener func(path string) (*os.File, error)
+
+// FileTransferStatus is the asynchronous send_file task snapshot returned over IPC.
+type FileTransferStatus struct {
+	ID           string `json:"id"`
+	FileName     string `json:"file_name"`
+	FileSize     int64  `json:"file_size"`
+	BytesSent    int64  `json:"bytes_sent"`
+	State        string `json:"state"` // running | completed | failed | cancelled
+	Message      string `json:"message,omitempty"`
+	SavedPath    string `json:"saved_path,omitempty"`
+	SHA256       string `json:"sha256,omitempty"`
+	StartedAtMs  int64  `json:"started_at_ms,omitempty"`
+	FinishedAtMs int64  `json:"finished_at_ms,omitempty"`
 }
 
 type Status struct {
@@ -98,12 +125,13 @@ type Status struct {
 }
 
 type Response struct {
-	OK      bool             `json:"ok"`
-	Message string           `json:"message,omitempty"`
-	Status  *Status          `json:"status,omitempty"`
-	Routes  []protocol.Route `json:"routes,omitempty"`
-	Logs    []string         `json:"logs,omitempty"`
-	LogSeq  uint64           `json:"log_seq,omitempty"`
+	OK       bool                `json:"ok"`
+	Message  string              `json:"message,omitempty"`
+	Status   *Status             `json:"status,omitempty"`
+	Routes   []protocol.Route    `json:"routes,omitempty"`
+	Logs     []string            `json:"logs,omitempty"`
+	LogSeq   uint64              `json:"log_seq,omitempty"`
+	Transfer *FileTransferStatus `json:"transfer,omitempty"`
 }
 
 // Client is a single named-pipe IPC connection.

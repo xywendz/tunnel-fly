@@ -10,10 +10,11 @@ TunnelFly 服务端：独立 Go module（`module tunnel-server`），纯后端�
 |---|---|
 | 用户（User） | 管理控制台与隧道登录账号，密码 Argon2id 哈希，登录签发 12 小时 JWT；`role` 为 `admin` / `operator` / `user`，`status` 可启停用 |
 | 被控端（Agent） | 主动外连 `GET /tunnel/agent`（WSS），注册客户端信息、暴露服务与可达网段；无需内网入站端口 |
-| 访问端（Visitor） | 通过 `POST /api/v1/visitor/login` 用账号 + 目标 token 配对，连接 `GET /tunnel/visitor`，由服务端中心路由到对应被控端 |
-| Token | 由 Agent 自行设置并在登录时上报的配对凭证，仅存加盐哈希并绑定到该 `client_id`（先到先得）；已登录用户输入同一 token 即可配对访问，无需管理端签发 |
+| 访问端（Visitor） | 通过 `POST /api/v1/visitor/login` 用账号 + 目标主机ID + 配对 token 配对，连接 `GET /tunnel/visitor`，由服务端中心路由到对应被控端 |
+| 主机ID（host_id） | 被控端 Agent 自动生成的唯一标识（`HOST-XXXX-XXXX-XXXX-XXXX`，64 位随机），是客户端身份主键；同一主机ID + 同一 token 重连复用同一客户端 |
+| Token | 被控端在配置文件中配置的配对凭证（不限制格式与长度，任意非空字符串即可，首尾空白会被去除；建议 `tkn_` + 32 位十六进制以保持高熵），仅存按主机ID域分离的加盐哈希 `HMAC(pepper, host_id \x00 token)`，因此不同主机可使用相同 token 字符串；另存 AES-GCM 密文供管理端查看；同一主机ID换 token 会被拒绝 |
 | 服务（Service） | Agent 声明的单服务映射（协议、本地 IP:port、期望公网端口、来源 CIDR/并发/带宽策略）；服务端从 `port_start..port_end` 分配公网端口并动态监听 |
-| 网段路由（Route） | Agent 声明的内网 CIDR + 端口策略，下发给持有同一配对 token 的访问端，实现「直接输内网 IP:port」透明代理 |
+| 网段路由（Route） | Agent 声明的内网 CIDR + 端口策略，下发给持有同一主机ID + 配对 token 的访问端，实现「直接输内网 IP:port」透明代理 |
 | 审计（Audit） | 记录连接、流打开/关闭、拒绝原因（含 `src/dst IP:port`、用户/客户端/服务/路由 ID、字节数、时长） |
 
 ### 2. 用户角色与权限
@@ -24,7 +25,7 @@ TunnelFly 服务端：独立 Go module（`module tunnel-server`），纯后端�
 | `operator` | 当前实现中与 `admin` 等价（均通过 `s.admin` 中间件与前端 `isAdmin()`） | 可作为日常运维账号分配，后续可按策略收窄权限 |
 | `user` | 只读：概览、设置读取、客户端/服务/路由、审计查询；所有写操作返回 `admin role required` | 仅查看状态与审计，或作为 Agent/Visitor 的隧道登录账号 |
 
-Agent 与 Visitor 的隧道登录使用用户账号 + 密码：Agent 自行设置配对 token 并在 `POST /api/v1/agent/login` 上报，服务端登记并绑定到该客户端；任意已登录用户凭同一 token 经 `POST /api/v1/visitor/login` 配对，服务端签发带 `UserID / ClientID / TokenID / Role` 的 JWT，再建立 WSS 会话。
+被控端 Agent 无需账号密码：在配置文件中配置服务端地址与配对 token（未配置 token 时被控端启动报错），首次启动自动生成主机ID并持久化（启动时打印到控制台日志），在 `POST /api/v1/agent/login` 上报主机ID + token；服务端按主机ID登记/复用客户端（归属首个 admin），同一主机ID + token 幂等，同一 token 字符串可用于不同主机（哈希按主机ID域分离），同一主机ID换 token 返回冲突。管理端 admin/operator 可通过 `GET /api/v1/clients/{id}/token` 查看被控端配对 token（记 `view_token` 审计），客户端列表只返回 `host_id` 不返回明文。访问端用户先登录账号，再在 `POST /api/v1/visitor/login` 提交 `{username, password, host_id, token}`，服务端按主机ID定位客户端、校验主机域哈希后签发带 `UserID / ClientID / TokenID / Role` 的 JWT，再建立 WSS 会话。
 
 ### 3. 两种接入模式
 
@@ -73,6 +74,6 @@ cp tunnel-server/config.yml.example tunnel-server/config.yml
 docker compose up -d --build
 ```
 
-主要 REST API：`POST /api/v1/auth/login`、`GET/PUT /api/v1/settings`、`GET/POST/PUT/DELETE /api/v1/users`、`GET/DELETE /api/v1/clients`、`POST /api/v1/clients/{id}/disconnect`、`GET/POST /api/v1/clients/{id}/services|routes`、`POST /api/v1/agent/login`（Agent 上报配对 token）、`POST /api/v1/visitor/login`（凭配对 token 连接被控端）、`GET /api/v1/audit`、`GET /api/v1/stats/overview`。所有业务接口（除登录与健康检查）要求 `Authorization: Bearer <JWT>`。
+主要 REST API：`POST /api/v1/auth/login`、`GET/PUT /api/v1/settings`、`GET/POST/PUT/DELETE /api/v1/users`、`GET/DELETE /api/v1/clients`、`POST /api/v1/clients/{id}/disconnect`、`GET/POST /api/v1/clients/{id}/services|routes`、`GET /api/v1/clients/{id}/token`（查看被控端配对 token，admin/operator）、`POST /api/v1/agent/login`（Agent 上报主机ID与配对 token）、`POST /api/v1/visitor/login`（凭主机ID + 配对 token 连接被控端）、`GET /api/v1/audit`、`GET /api/v1/stats/overview`。所有业务接口（除登录与健康检查）要求 `Authorization: Bearer <JWT>`。
 
 测试：`GOWORK=off go test ./...`。更完整的协议与部署设计见仓库 `docs/` 目录。

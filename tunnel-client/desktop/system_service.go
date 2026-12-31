@@ -19,19 +19,19 @@ import (
 // login session. The single controlled-end agent and the visitor share these
 // settings; tokens are configured for the local agent and visitor targets.
 type SystemService struct {
-	mu             sync.Mutex
-	app            *application.App
-	sys            SystemConfig
-	password       string
-	role           string
-	loggedIn       bool
-	loginError     string
-	end            ControlledEnd
-	visitor        VisitorConfig
-	visitorTargets VisitorTargets
-	onLogin        func(uint64)
-	onLogout       func()
-	epoch          uint64
+	mu              sync.Mutex
+	app             *application.App
+	sys             SystemConfig
+	password        string
+	role            string
+	loggedIn        bool
+	loginError      string
+	end             ControlledEnd
+	visitor         VisitorConfig
+	visitorTargets  VisitorTargets
+	onServerChanged func()
+	configured      bool
+	epoch           uint64
 }
 
 func (s *SystemService) setApp(app *application.App) { s.app = app }
@@ -41,6 +41,7 @@ func (s *SystemService) setApp(app *application.App) { s.app = app }
 // agent and visitor pages never need a second address or login form.
 func (s *SystemService) Load() SystemConfig {
 	s.mu.Lock()
+	configured := configFileExists()
 	sys, password, end, vis, targets, err := LoadConfig()
 	if err != nil {
 		s.mu.Unlock()
@@ -56,6 +57,7 @@ func (s *SystemService) Load() SystemConfig {
 	s.visitorTargets = targets
 	s.loggedIn = false
 	s.loginError = ""
+	s.configured = configured
 	s.emitStatusLocked()
 	s.mu.Unlock()
 	return s.sys
@@ -72,6 +74,8 @@ func (s *SystemService) Save(sys SystemConfig) error {
 		return fmt.Errorf("服务端地址不能为空")
 	}
 	changed := addr != s.sys.ServerAddress
+	wasConfigured := s.configured
+	s.configured = true
 	s.sys.ServerAddress = addr
 	if u := strings.TrimSpace(sys.Username); u != "" {
 		s.sys.Username = u
@@ -92,7 +96,11 @@ func (s *SystemService) Save(sys SystemConfig) error {
 		return err
 	}
 	s.emitStatusLocked()
+	restartAgent := changed || !wasConfigured
 	s.mu.Unlock()
+	if restartAgent && s.onServerChanged != nil {
+		s.onServerChanged()
+	}
 	return nil
 }
 
@@ -172,20 +180,13 @@ func (s *SystemService) Login(username, password string) (LoginResult, error) {
 	}
 	s.epoch++
 	s.emitStatusLocked()
-	epoch := s.epoch
 	s.mu.Unlock()
-	// Logging in brings the local controlled-end agent online automatically so
-	// the client is immediately visible in the admin console. Run asynchronously
-	// to keep the login response snappy; the callback checks the session epoch
-	// before publishing the agent.
-	if s.onLogin != nil {
-		go s.onLogin(epoch)
-	}
 	return LoginResult{OK: true, Role: out.Data.Role, Message: "登录成功"}, nil
 }
 
-// Logout clears the runtime user session and stops the local agent while
-// keeping the locally saved credentials so the next start logs in silently.
+// Logout clears the runtime user session. The locally saved credentials stay
+// so the next start can log in silently; the controlled-end agent keeps
+// running because it no longer depends on a user login.
 func (s *SystemService) Logout() {
 	s.mu.Lock()
 	s.loggedIn = false
@@ -195,9 +196,6 @@ func (s *SystemService) Logout() {
 	_ = s.persistLocked()
 	s.emitStatusLocked()
 	s.mu.Unlock()
-	if s.onLogout != nil {
-		s.onLogout()
-	}
 }
 
 func (s *SystemService) sessionEpoch() uint64 {
@@ -288,6 +286,7 @@ type systemSnapshot struct {
 	username       string
 	password       string
 	loggedIn       bool
+	configured     bool
 	visitor        VisitorConfig
 	visitorTargets VisitorTargets
 }
@@ -297,7 +296,8 @@ func (s *SystemService) snapshot() systemSnapshot {
 	defer s.mu.Unlock()
 	return systemSnapshot{
 		sys: s.sys, username: s.sys.Username, password: s.password,
-		loggedIn: s.loggedIn, visitor: s.visitor, visitorTargets: s.visitorTargets,
+		loggedIn: s.loggedIn, configured: s.configured,
+		visitor: s.visitor, visitorTargets: s.visitorTargets,
 	}
 }
 

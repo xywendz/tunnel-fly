@@ -50,3 +50,37 @@ func TestPortPolicy(t *testing.T) {
 		t.Fatal("invalid range accepted")
 	}
 }
+
+func TestEncryptDecryptToken(t *testing.T) {
+	enc, err := EncryptToken("pepper-1", "tkn_abcdef0123456789")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enc == "tkn_abcdef0123456789" || len(enc) < 5 || enc[:3] != "v1:" {
+		t.Fatalf("unexpected ciphertext: %q", enc)
+	}
+	got, err := DecryptToken("pepper-1", enc)
+	if err != nil || got != "tkn_abcdef0123456789" {
+		t.Fatalf("decrypt = %q err=%v", got, err)
+	}
+	if _, err := DecryptToken("pepper-2", enc); err == nil {
+		t.Fatal("wrong pepper accepted")
+	}
+	if _, err := DecryptToken("pepper-1", "not-a-ciphertext"); err == nil {
+		t.Fatal("malformed ciphertext accepted")
+	}
+}
+
+func TestHashHostTokenScopedByHost(t *testing.T) {
+	a := HashHostToken("pepper", "HOST-1111-2222-3333-4444", "tkn_same")
+	b := HashHostToken("pepper", "HOST-5555-6666-7777-8888", "tkn_same")
+	if a == b {
+		t.Fatal("same token on different hosts produced same hash")
+	}
+	if a != HashHostToken("pepper", "HOST-1111-2222-3333-4444", "tkn_same") {
+		t.Fatal("hash not deterministic")
+	}
+	if a == HashHostToken("pepper", "HOST-1111-2222-3333-4444", "tkn_other") {
+		t.Fatal("different tokens produced same hash")
+	}
+}

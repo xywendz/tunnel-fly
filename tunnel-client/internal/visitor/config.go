@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"tunnel-client/internal/protocol"
 )
 
 var envPlaceholder = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -33,6 +35,7 @@ type Config struct {
 		Address string `yaml:"address"`
 	} `yaml:"server"`
 	Auth struct {
+		HostID   string `yaml:"host_id"`
 		Username string `yaml:"username"`
 		Password string `yaml:"password"`
 		Token    string `yaml:"token"`
@@ -52,6 +55,7 @@ type Config struct {
 
 func (c *Config) normalize() error {
 	c.Server.Address = strings.TrimSpace(expandEnv(c.Server.Address))
+	c.Auth.HostID = strings.TrimSpace(expandEnv(c.Auth.HostID))
 	c.Auth.Username = strings.TrimSpace(expandEnv(c.Auth.Username))
 	c.Auth.Password = expandEnv(c.Auth.Password)
 	c.Auth.Token = strings.TrimSpace(expandEnv(c.Auth.Token))
@@ -64,6 +68,11 @@ func (c *Config) normalize() error {
 	if c.Auth.Token == "" {
 		return fmt.Errorf("auth.token is required")
 	}
+	hostID, err := protocol.NormalizeHostID(c.Auth.HostID)
+	if err != nil {
+		return fmt.Errorf("auth.host_id is required (e.g. HOST-1A2B-3C4D-5E6F-7A8B): %w", err)
+	}
+	c.Auth.HostID = hostID
 	if c.Mode == "" {
 		c.Mode = "host_proxy"
 	}
@@ -103,6 +112,7 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	var flat struct {
 		ServerAddress string `yaml:"server_address"`
+		HostID        string `yaml:"host_id"`
 		Username      string `yaml:"username"`
 		Password      string `yaml:"password"`
 		Token         string `yaml:"token"`
@@ -112,6 +122,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.Server.Address == "" && flat.ServerAddress != "" {
 		cfg.Server.Address = flat.ServerAddress
+	}
+	if cfg.Auth.HostID == "" && flat.HostID != "" {
+		cfg.Auth.HostID = flat.HostID
 	}
 	if cfg.Auth.Username == "" && flat.Username != "" {
 		cfg.Auth.Username = flat.Username

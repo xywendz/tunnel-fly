@@ -4,7 +4,9 @@
 
 /**
  * AgentService runs the single controlled-end agent on this client. One client
- * owns exactly one agent, sharing the system server address and logged-in user.
+ * owns exactly one agent; it only needs the shared server address, auto-
+ * generates its host ID on first start, and requires the pairing token to be
+ * configured (config.json / agent page) before it can start.
  * @module
  */
 
@@ -15,6 +17,24 @@ import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Cr
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import * as $models from "./models.js";
+
+/**
+ * AutoStart brings the controlled end online on app launch when a saved
+ * configuration exists. The agent does not require any user login.
+ * @returns {$CancellablePromise<void>}
+ */
+export function AutoStart() {
+    return $Call.ByID(156248089);
+}
+
+/**
+ * Restart stops the current agent (if any) and starts it again with the latest
+ * server address / configuration.
+ * @returns {$CancellablePromise<void>}
+ */
+export function Restart() {
+    return $Call.ByID(500131607);
+}
 
 /**
  * Start starts the local controlled-end agent with its token and route declarations.

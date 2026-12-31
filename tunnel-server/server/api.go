@@ -239,6 +239,51 @@ func (s *Server) apiClientRoutes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 0, "ok", routes)
 }
 
+// apiClientToken returns the plaintext pairing token of a controlled end for
+// administrators. Access is restricted to admin/operator and every view is
+// written to the audit log.
+func (s *Server) apiClientToken(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		writeJSON(w, protocol.ErrAuthFailed, "invalid id", nil)
+		return
+	}
+	c, err := s.st.ClientByID(id)
+	if err != nil {
+		writeJSON(w, protocol.ErrServiceDisabled, "被控端不存在", nil)
+		return
+	}
+	if c.HostID == "" || !c.TokenID.Valid {
+		writeJSON(w, protocol.ErrTokenInvalid, "该被控端尚未登记主机ID与 token", nil)
+		return
+	}
+	tok, err := s.st.TokenByID(c.TokenID.Int64)
+	if err != nil {
+		writeJSON(w, protocol.ErrTokenInvalid, "该被控端未找到绑定的 token", nil)
+		return
+	}
+	if tok.SecretEnc == "" {
+		writeJSON(w, protocol.ErrTokenInvalid, "该被控端为旧版本登记，未保存可查看的 token；请升级被控端后重新登记", nil)
+		return
+	}
+	token, err := auth.DecryptToken(s.pepper, tok.SecretEnc)
+	if err != nil {
+		writeJSON(w, protocol.ErrInternal, "token 解密失败: "+err.Error(), nil)
+		return
+	}
+	var uid int64
+	if claims, err := s.authenticate(r); err == nil {
+		uid = claims.UserID
+	}
+	s.audit(store.AuditEntry{
+		UserID: nullInt64(uid), ClientID: nullInt64(id),
+		Action: "view_token", Result: "allow",
+	})
+	writeJSON(w, 0, "ok", map[string]any{
+		"client_id": id, "name": c.Name, "host_id": c.HostID, "token": token,
+	})
+}
+
 type visitorView struct {
 	ID            string    `json:"id"`
 	UserID        int64     `json:"user_id"`

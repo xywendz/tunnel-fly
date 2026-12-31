@@ -2,6 +2,8 @@
 package auth
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -75,6 +77,71 @@ func HashToken(pepper, token string) string {
 	mac := hmac.New(sha256.New, []byte(pepper))
 	_, _ = mac.Write([]byte(token))
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// HashHostToken scopes a token to a host identifier so the same token string
+// may be reused by different controlled ends without colliding.
+func HashHostToken(pepper, hostID, token string) string {
+	mac := hmac.New(sha256.New, []byte(pepper))
+	_, _ = mac.Write([]byte(hostID))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(token))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+const tokenEncPrefix = "v1:"
+
+func tokenEncKey(pepper string) []byte {
+	sum := sha256.Sum256([]byte("tunnel-fly/token-enc/v1:" + pepper))
+	return sum[:]
+}
+
+// EncryptToken encrypts a pairing token with AES-256-GCM using a key derived
+// from the server pepper so administrators can view it later. The result is
+// "v1:" + base64(nonce || ciphertext).
+func EncryptToken(pepper, token string) (string, error) {
+	block, err := aes.NewCipher(tokenEncKey(pepper))
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nil, nonce, []byte(token), nil)
+	return tokenEncPrefix + base64.RawStdEncoding.EncodeToString(append(nonce, sealed...)), nil
+}
+
+// DecryptToken reverses EncryptToken.
+func DecryptToken(pepper, enc string) (string, error) {
+	if !strings.HasPrefix(enc, tokenEncPrefix) {
+		return "", errors.New("unsupported token ciphertext")
+	}
+	raw, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(enc, tokenEncPrefix))
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(tokenEncKey(pepper))
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) < gcm.NonceSize() {
+		return "", errors.New("token ciphertext too short")
+	}
+	nonce, ciphertext := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
+	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
 }
 
 func NewPepper() (string, error) {

@@ -19,6 +19,7 @@ type storedEnd struct {
 type storedVisitorTarget struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
+	HostID   string `json:"host_id,omitempty"`
 	TokenEnc string `json:"token_enc,omitempty"`
 }
 
@@ -62,6 +63,17 @@ func configPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, "config.json"), nil
+}
+
+// configFileExists reports whether a persisted config.json exists. It is used
+// to decide whether the controlled end should auto-start on app launch.
+func configFileExists() bool {
+	p, err := configPath()
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(p)
+	return err == nil
 }
 
 // LoadConfig reads the persisted system config, the single controlled end and
@@ -110,7 +122,7 @@ func LoadConfig() (SystemConfig, string, ControlledEnd, VisitorConfig, VisitorTa
 	}
 	if se != nil {
 		tok, _ := dpapiUnprotect(se.TokenEnc)
-		end = ControlledEnd{Name: se.Name, Token: tok, Routes: se.Routes}
+		end = ControlledEnd{Name: se.Name, HostID: se.HostID, Token: tok, Routes: se.Routes}
 	} else if sc.LegacyTokenEnc != "" || sc.LegacyClientName != "" || len(sc.LegacyRoutes) > 0 {
 		tok, _ := dpapiUnprotect(sc.LegacyTokenEnc)
 		end = ControlledEnd{Name: sc.LegacyClientName, Token: tok, Routes: sc.LegacyRoutes}
@@ -118,7 +130,7 @@ func LoadConfig() (SystemConfig, string, ControlledEnd, VisitorConfig, VisitorTa
 
 	for _, st := range sc.VisitorTargets {
 		tok, _ := dpapiUnprotect(st.TokenEnc)
-		targets.Targets = append(targets.Targets, VisitorTarget{ID: st.ID, Name: st.Name, Token: tok})
+		targets.Targets = append(targets.Targets, VisitorTarget{ID: st.ID, Name: st.Name, HostID: st.HostID, Token: tok})
 	}
 	targets.Selected = sc.VisitorSelected
 	if len(targets.Targets) > 0 {
@@ -181,7 +193,7 @@ func SaveConfig(sys SystemConfig, password string, end ControlledEnd, vis Visito
 		return err
 	}
 	sc.End = &storedEnd{
-		ControlledEnd: ControlledEnd{Name: end.Name, Routes: end.Routes},
+		ControlledEnd: ControlledEnd{Name: end.Name, HostID: end.HostID, Routes: end.Routes},
 		TokenEnc:      tokEnc,
 	}
 	for _, t := range targets.Targets {
@@ -189,7 +201,7 @@ func SaveConfig(sys SystemConfig, password string, end ControlledEnd, vis Visito
 		if err != nil {
 			return err
 		}
-		sc.VisitorTargets = append(sc.VisitorTargets, storedVisitorTarget{ID: t.ID, Name: t.Name, TokenEnc: enc})
+		sc.VisitorTargets = append(sc.VisitorTargets, storedVisitorTarget{ID: t.ID, Name: t.Name, HostID: t.HostID, TokenEnc: enc})
 	}
 	b, err := json.MarshalIndent(sc, "", "  ")
 	if err != nil {

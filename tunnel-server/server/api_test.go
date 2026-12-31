@@ -1,8 +1,6 @@
 package server
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +13,7 @@ import (
 	"time"
 
 	"tunnel-server/auth"
+	"tunnel-server/protocol"
 	"tunnel-server/store"
 
 	"github.com/hashicorp/yamux"
@@ -73,14 +72,15 @@ func TestListEndpointsReturnEmptyArrays(t *testing.T) {
 	}
 }
 
-// TestAgentSelfReportedTokenFlow verifies the new pairing model:
-//   - Agent sets its own token and reports it on login; the server registers it
-//     and binds it to the client, so the client shows up in /api/v1/clients.
-//   - First-come-first-served: a second agent reporting the same token is
-//     rejected and leaves no phantom client row.
-//   - Any authenticated user can use the token to pair as a visitor.
-//   - Admin token issuance endpoints are gone.
-func TestAgentSelfReportedTokenFlow(t *testing.T) {
+// TestAgentHostIdentityAndTokenView verifies the host-scoped pairing model:
+//   - Agent registers with self-generated host_id + token (no username/password).
+//   - The same token string on a different host_id is accepted (duplicate token
+//     issue resolved); the same host_id with a different token is rejected.
+//   - Re-registering with the same host_id + token reuses the client row.
+//   - Admin/operator can view the plaintext token; plain users are denied and
+//     the view is audited.
+//   - Visitor login requires host_id + token.
+func TestAgentHostIdentityAndTokenView(t *testing.T) {
 	srv, err := New(Config{
 		DBPath:        filepath.Join(t.TempDir(), "test.db"),
 		AdminUser:     "admin",
@@ -118,85 +118,132 @@ func TestAgentSelfReportedTokenFlow(t *testing.T) {
 		return rec
 	}
 	adminBearer := login("admin", "testpass123")
-	agentLogin := func(clientName, token string) *httptest.ResponseRecorder {
+	agentRegister := func(hostID, token, clientName string) *httptest.ResponseRecorder {
 		return post("/api/v1/agent/login", fmt.Sprintf(
-			`{"username":"admin","password":"testpass123","client_name":%q,"token":%q}`, clientName, token))
+			`{"host_id":%q,"token":%q,"client_name":%q,"os":"linux","arch":"amd64","version":"test"}`, hostID, token, clientName))
 	}
-	listClients := func() []struct {
+	type clientRow struct {
 		ID      int64  `json:"id"`
+		HostID  string `json:"host_id"`
 		Name    string `json:"name"`
 		TokenID *struct {
 			Int64 int64 `json:"Int64"`
 			Valid bool  `json:"Valid"`
 		} `json:"token_id"`
-	} {
+	}
+	listClients := func() []clientRow {
 		rec := authed(http.MethodGet, "/api/v1/clients", "", adminBearer)
 		var env struct {
-			Code int `json:"code"`
-			Data []struct {
-				ID      int64  `json:"id"`
-				Name    string `json:"name"`
-				TokenID *struct {
-					Int64 int64 `json:"Int64"`
-					Valid bool  `json:"Valid"`
-				} `json:"token_id"`
-			} `json:"data"`
+			Code int         `json:"code"`
+			Data []clientRow `json:"data"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.Code != 0 {
 			t.Fatalf("list clients failed: %s", rec.Body.String())
 		}
 		return env.Data
 	}
+	host1, err := protocol.NewHostID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	host2, err := protocol.NewHostID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Token format and length are intentionally unrestricted: any non-empty
+	// string is accepted (spaces, symbols, unicode and 1-char tokens included).
+	tokenA := "a b!中文-token"
+	tokenB := "x"
 
-	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	token := "tkn_" + hex.EncodeToString(b)
-
-	// Empty token is rejected without creating a client.
-	empty := agentLogin("no-token", "")
-	var emptyEnv struct{ Code uint32 `json:"code"` }
-	_ = json.Unmarshal(empty.Body.Bytes(), &emptyEnv)
-	if emptyEnv.Code == 0 || len(listClients()) != 0 {
-		t.Fatalf("empty token should be rejected without creating a client: %s", empty.Body.String())
+	// Invalid host/token are rejected without creating a client.
+	if rec := agentRegister("bad-host", tokenA, "bad"); rec.Code == 0 {
+		t.Fatalf("invalid host id should be rejected: %s", rec.Body.String())
+	}
+	if rec := agentRegister(host1, "", "no-token"); rec.Code == 0 {
+		t.Fatalf("empty token should be rejected: %s", rec.Body.String())
+	}
+	if len(listClients()) != 0 {
+		t.Fatalf("rejected registrations created phantom clients: %+v", listClients())
 	}
 
-	// Agent reports its own token twice; binding stays intact.
+	// Same host + token twice reuses the client row.
+	var firstID uint32
 	for i := 0; i < 2; i++ {
-		rec := agentLogin("office-pc", token)
+		rec := agentRegister(strings.ToLower(host1), tokenA, "office-pc")
 		var out struct {
-			Code int `json:"code"`
+			Code uint32 `json:"code"`
 			Data struct {
+				HostID   string `json:"host_id"`
 				ClientID uint32 `json:"client_id"`
 				TokenID  int64  `json:"token_id"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Code != 0 || out.Data.ClientID == 0 {
-			t.Fatalf("agent login #%d failed: %s", i+1, rec.Body.String())
+			t.Fatalf("agent register #%d failed: %s", i+1, rec.Body.String())
+		}
+		if out.Data.HostID != host1 {
+			t.Fatalf("host id not canonicalized: %q", out.Data.HostID)
+		}
+		if i == 0 {
+			firstID = out.Data.ClientID
+		} else if out.Data.ClientID != firstID {
+			t.Fatalf("re-register changed client id: %d -> %d", firstID, out.Data.ClientID)
 		}
 		clients := listClients()
-		if len(clients) != 1 || clients[0].Name != "office-pc" ||
-			clients[0].TokenID == nil || !clients[0].TokenID.Valid || clients[0].TokenID.Int64 != out.Data.TokenID {
-			t.Fatalf("agent login #%d lost token binding: %+v", i+1, clients)
+		if len(clients) != 1 || clients[0].HostID != host1 || clients[0].Name != "office-pc" ||
+			clients[0].TokenID == nil || !clients[0].TokenID.Valid {
+			t.Fatalf("agent register #%d client state wrong: %+v", i+1, clients)
 		}
 	}
 
-	// Duplicate token from another client is rejected (first-come-first-served).
-	dup := agentLogin("other-pc", token)
-	var dupEnv struct {
+	// Same token string on another host is accepted: host_id scopes the token.
+	rec2 := agentRegister(host2, tokenA, "branch-pc")
+	var out2 struct {
+		Code uint32 `json:"code"`
+		Data struct {
+			ClientID uint32 `json:"client_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &out2); err != nil || out2.Code != 0 || out2.Data.ClientID == 0 || out2.Data.ClientID == firstID {
+		t.Fatalf("same token on another host should be accepted: %s", rec2.Body.String())
+	}
+	if clients := listClients(); len(clients) != 2 {
+		t.Fatalf("expected 2 clients, got %+v", clients)
+	}
+
+	// Same host with a different token is rejected.
+	conflict := agentRegister(host1, tokenB, "hijack")
+	var conflictEnv struct {
 		Code    uint32 `json:"code"`
 		Message string `json:"message"`
 	}
-	_ = json.Unmarshal(dup.Body.Bytes(), &dupEnv)
-	if dupEnv.Code == 0 || !strings.Contains(dupEnv.Message, "占用") {
-		t.Fatalf("duplicate token should be rejected: %s", dup.Body.String())
+	_ = json.Unmarshal(conflict.Body.Bytes(), &conflictEnv)
+	if conflictEnv.Code == 0 || !strings.Contains(conflictEnv.Message, "占用") {
+		t.Fatalf("host id with different token should be rejected: %s", conflict.Body.String())
 	}
-	if clients := listClients(); len(clients) != 1 {
-		t.Fatalf("duplicate token created a phantom client: %+v", clients)
+	if clients := listClients(); len(clients) != 2 {
+		t.Fatalf("conflict registration changed client count: %+v", clients)
 	}
 
-	// Another authenticated user holding the token is accepted by visitor
-	// login (no user grant check); only the live WSS session is missing here
-	// because this test does not dial /tunnel/agent (covered in e2e tests).
+	// Admin can view the plaintext token; the response is audited.
+	tokenRec := authed(http.MethodGet, fmt.Sprintf("/api/v1/clients/%d/token", firstID), "", adminBearer)
+	var tokenEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			HostID string `json:"host_id"`
+			Token  string `json:"token"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(tokenRec.Body.Bytes(), &tokenEnv); err != nil || tokenEnv.Code != 0 ||
+		tokenEnv.Data.Token != tokenA || tokenEnv.Data.HostID != host1 {
+		t.Fatalf("view token failed: %s", tokenRec.Body.String())
+	}
+	auditRec := authed(http.MethodGet, "/api/v1/audit?limit=20", "", adminBearer)
+	if !strings.Contains(auditRec.Body.String(), `"view_token"`) {
+		t.Fatalf("view_token audit entry missing: %s", auditRec.Body.String())
+	}
+
+	// Plain users cannot view tokens and can pair as visitor with host_id + token.
 	hash, err := auth.HashPassword("otherpass123")
 	if err != nil {
 		t.Fatal(err)
@@ -204,9 +251,17 @@ func TestAgentSelfReportedTokenFlow(t *testing.T) {
 	if err := srv.Store().CreateUser(&store.User{Username: "alice", PasswordHash: hash, Role: "user"}); err != nil {
 		t.Fatal(err)
 	}
-	_ = login("alice", "otherpass123")
+	aliceBearer := login("alice", "otherpass123")
+	denied := authed(http.MethodGet, fmt.Sprintf("/api/v1/clients/%d/token", firstID), "", aliceBearer)
+	var deniedEnv struct {
+		Code int `json:"code"`
+	}
+	_ = json.Unmarshal(denied.Body.Bytes(), &deniedEnv)
+	if deniedEnv.Code == 0 {
+		t.Fatalf("plain user should not view tokens: %s", denied.Body.String())
+	}
 	vis := post("/api/v1/visitor/login", fmt.Sprintf(
-		`{"username":"alice","password":"otherpass123","token":%q}`, token))
+		`{"username":"alice","password":"otherpass123","host_id":%q,"token":%q}`, host1, tokenA))
 	var visOut struct {
 		Code    uint32 `json:"code"`
 		Message string `json:"message"`
@@ -214,8 +269,26 @@ func TestAgentSelfReportedTokenFlow(t *testing.T) {
 	if err := json.Unmarshal(vis.Body.Bytes(), &visOut); err != nil || visOut.Code != 2002 {
 		t.Fatalf("expected token accepted for another user (client offline), got: %s", vis.Body.String())
 	}
+	wrong := post("/api/v1/visitor/login", fmt.Sprintf(
+		`{"username":"alice","password":"otherpass123","host_id":%q,"token":%q}`, host1, tokenB))
+	var wrongOut struct {
+		Code uint32 `json:"code"`
+	}
+	_ = json.Unmarshal(wrong.Body.Bytes(), &wrongOut)
+	if wrongOut.Code != 2001 {
+		t.Fatalf("wrong token should be rejected with 2001, got: %s", wrong.Body.String())
+	}
+	noHost := post("/api/v1/visitor/login", fmt.Sprintf(
+		`{"username":"alice","password":"otherpass123","token":%q}`, tokenA))
+	var noHostOut struct {
+		Code uint32 `json:"code"`
+	}
+	_ = json.Unmarshal(noHost.Body.Bytes(), &noHostOut)
+	if noHostOut.Code != 2001 {
+		t.Fatalf("missing host_id should be rejected with 2001, got: %s", noHost.Body.String())
+	}
 
-	// Admin token endpoints no longer exist.
+	// Legacy admin token endpoints remain removed.
 	for _, p := range []string{"/api/v1/tokens", "/api/v1/tokens/1/routes"} {
 		rec := authed(http.MethodGet, p, "", adminBearer)
 		if rec.Code != http.StatusNotFound {

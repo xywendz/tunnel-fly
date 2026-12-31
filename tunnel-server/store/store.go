@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -62,6 +63,7 @@ CREATE TABLE IF NOT EXISTS tokens (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
   secret_hash TEXT NOT NULL UNIQUE,
+  secret_enc TEXT,
   client_id INTEGER,
   owner_user_id INTEGER NOT NULL REFERENCES users(id),
   expires_at TIMESTAMP, status TEXT NOT NULL DEFAULT 'active',
@@ -77,11 +79,13 @@ CREATE TABLE IF NOT EXISTS token_grants (
 CREATE TABLE IF NOT EXISTS clients (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id),
+  host_id TEXT,
   name TEXT NOT NULL, os TEXT, arch TEXT, version TEXT,
   token_id INTEGER REFERENCES tokens(id),
   status TEXT NOT NULL DEFAULT 'offline', last_seen TIMESTAMP, last_ip TEXT,
   created_at TIMESTAMP NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_clients_host_id ON clients(host_id) WHERE host_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS services (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,6 +147,53 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts);
 CREATE INDEX IF NOT EXISTS idx_audit_client ON audit_logs(client_id, ts);
 `)
+	if err != nil {
+		return err
+	}
+	return migrateSchema(db)
+}
+
+// migrateSchema upgrades databases created by older versions in place.
+func migrateSchema(db *sql.DB) error {
+	if err := addColumnIfMissing(db, "clients", "host_id", "TEXT"); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_clients_host_id ON clients(host_id) WHERE host_id IS NOT NULL`); err != nil {
+		return err
+	}
+	return addColumnIfMissing(db, "tokens", "secret_enc", "TEXT")
+}
+
+func addColumnIfMissing(db *sql.DB, table, column, decl string) error {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if found {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + decl)
 	return err
 }
 
@@ -255,6 +306,7 @@ type Token struct {
 	ID          int64         `json:"id"`
 	Name        string        `json:"name"`
 	SecretHash  string        `json:"secret_hash,omitempty"`
+	SecretEnc   string        `json:"-"`
 	ClientID    sql.NullInt64 `json:"client_id"`
 	OwnerUserID int64         `json:"owner_user_id"`
 	ExpiresAt   sql.NullTime  `json:"expires_at"`
@@ -285,8 +337,8 @@ func (s *Store) CreateToken(t *Token, grantUserIDs []int64) error {
 
 func (s *Store) TokenByHash(hash string) (*Token, error) {
 	t := &Token{}
-	err := s.db.QueryRow(`SELECT id,name,secret_hash,client_id,owner_user_id,expires_at,status,created_at FROM tokens WHERE secret_hash=?`, hash).
-		Scan(&t.ID, &t.Name, &t.SecretHash, &t.ClientID, &t.OwnerUserID, &t.ExpiresAt, &t.Status, &t.CreatedAt)
+	err := s.db.QueryRow(`SELECT id,name,secret_hash,COALESCE(secret_enc,''),client_id,owner_user_id,expires_at,status,created_at FROM tokens WHERE secret_hash=?`, hash).
+		Scan(&t.ID, &t.Name, &t.SecretHash, &t.SecretEnc, &t.ClientID, &t.OwnerUserID, &t.ExpiresAt, &t.Status, &t.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -295,52 +347,157 @@ func (s *Store) TokenByHash(hash string) (*Token, error) {
 
 func (s *Store) TokenByID(id int64) (*Token, error) {
 	t := &Token{}
-	err := s.db.QueryRow(`SELECT id,name,secret_hash,client_id,owner_user_id,expires_at,status,created_at FROM tokens WHERE id=?`, id).
-		Scan(&t.ID, &t.Name, &t.SecretHash, &t.ClientID, &t.OwnerUserID, &t.ExpiresAt, &t.Status, &t.CreatedAt)
+	err := s.db.QueryRow(`SELECT id,name,secret_hash,COALESCE(secret_enc,''),client_id,owner_user_id,expires_at,status,created_at FROM tokens WHERE id=?`, id).
+		Scan(&t.ID, &t.Name, &t.SecretHash, &t.SecretEnc, &t.ClientID, &t.OwnerUserID, &t.ExpiresAt, &t.Status, &t.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
 	return t, nil
 }
 
-// RegisterAgentToken registers a pairing token self-reported by an Agent and
-// binds it to the given client. Tokens are first-come-first-served: an existing
-// token bound to a different client is rejected so the later Agent must pick a
-// different token. Any authenticated user can later use this token to reach the
-// bound controlled end.
-func (s *Store) RegisterAgentToken(hash string, clientID uint32, userID int64) (*Token, error) {
-	t, err := s.TokenByHash(hash)
+// ErrHostTokenConflict is returned when an existing host_id is re-registered
+// with a different token than the one already bound to it.
+var ErrHostTokenConflict = errors.New("host id already bound to another token")
+
+// RegisterAgentClient registers or refreshes a controlled end identified by
+// its self-generated host_id and pairing token. The token hash is scoped by
+// host_id, so different hosts may reuse the same token string. The first
+// registration creates the client and token rows; later registrations must
+// present the same token for that host_id.
+func (s *Store) RegisterAgentClient(hostID, tokenHash, tokenEnc, name, osName, arch, version, ip string, ownerUserID int64) (*Client, *Token, error) {
+	tx, err := s.db.Begin()
 	if err != nil {
-		t = &Token{
-			Name:        "agent-token",
-			SecretHash:  hash,
-			ClientID:    sql.NullInt64{Int64: int64(clientID), Valid: true},
-			OwnerUserID: userID,
-			Status:      "active",
-			CreatedAt:   time.Now().UTC(),
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	c := &Client{}
+	err = tx.QueryRow(`SELECT id,user_id,COALESCE(host_id,''),name,COALESCE(os,''),COALESCE(arch,''),COALESCE(version,''),token_id,status,last_seen,COALESCE(last_ip,''),created_at FROM clients WHERE host_id=?`, hostID).
+		Scan(&c.ID, &c.UserID, &c.HostID, &c.Name, &c.OS, &c.Arch, &c.Version, &c.TokenID, &c.Status, &c.LastSeen, &c.LastIP, &c.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		res, err := tx.Exec(`INSERT INTO clients(user_id,host_id,name,os,arch,version,status,last_seen,last_ip,created_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?)`, ownerUserID, hostID, name, osName, arch, version, "online", now, ip, now)
+		if err != nil {
+			return nil, nil, err
 		}
-		if err := s.CreateToken(t, []int64{userID}); err != nil {
-			return nil, err
+		id, _ := res.LastInsertId()
+		c = &Client{ID: id, UserID: ownerUserID, HostID: hostID, Name: name, OS: osName, Arch: arch, Version: version,
+			Status: "online", LastSeen: sql.NullTime{Time: now, Valid: true}, LastIP: ip, CreatedAt: now}
+		t, err := createAgentTokenTx(tx, uint32(c.ID), tokenHash, tokenEnc, ownerUserID, now)
+		if err != nil {
+			return nil, nil, err
 		}
-		return t, nil
-	}
-	if t.Status != "active" {
-		return nil, errors.New("token revoked")
-	}
-	if t.ExpiresAt.Valid && t.ExpiresAt.Time.Before(time.Now().UTC()) {
-		return nil, errors.New("token expired")
-	}
-	if t.ClientID.Valid && int64(t.ClientID.Int64) != int64(clientID) {
-		return nil, errors.New("token already bound to another client")
-	}
-	if !t.ClientID.Valid {
-		if _, err := s.db.Exec(`UPDATE tokens SET client_id=? WHERE id=?`, clientID, t.ID); err != nil {
-			return nil, err
+		if _, err := tx.Exec(`UPDATE clients SET token_id=? WHERE id=?`, t.ID, c.ID); err != nil {
+			return nil, nil, err
 		}
-		t.ClientID = sql.NullInt64{Int64: int64(clientID), Valid: true}
+		c.TokenID = sql.NullInt64{Int64: t.ID, Valid: true}
+		if err := tx.Commit(); err != nil {
+			return nil, nil, err
+		}
+		return c, t, nil
 	}
-	_, _ = s.db.Exec(`INSERT OR IGNORE INTO token_grants(token_id,user_id) VALUES(?,?)`, t.ID, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var tok *Token
+	if c.TokenID.Valid {
+		tok, err = tokenByIDTx(tx, c.TokenID.Int64)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, err
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			tok = nil
+		}
+	}
+	if tok == nil {
+		tok, err = tokenByClientTx(tx, c.ID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, err
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			tok = nil
+		}
+	}
+	if tok == nil {
+		tok, err = createAgentTokenTx(tx, uint32(c.ID), tokenHash, tokenEnc, ownerUserID, now)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if tok.SecretHash != tokenHash {
+			return nil, nil, ErrHostTokenConflict
+		}
+		if tok.Status != "active" {
+			return nil, nil, errors.New("token revoked")
+		}
+		if tok.ExpiresAt.Valid && tok.ExpiresAt.Time.Before(now) {
+			return nil, nil, errors.New("token expired")
+		}
+	}
+	if _, err := tx.Exec(`UPDATE clients SET name=?,os=?,arch=?,version=?,token_id=?,status='online',last_seen=?,last_ip=? WHERE id=?`,
+		name, osName, arch, version, tok.ID, now, ip, c.ID); err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	c.HostID = hostID
+	c.Name, c.OS, c.Arch, c.Version = name, osName, arch, version
+	c.TokenID = sql.NullInt64{Int64: tok.ID, Valid: true}
+	c.Status = "online"
+	c.LastSeen = sql.NullTime{Time: now, Valid: true}
+	c.LastIP = ip
+	return c, tok, nil
+}
+
+func createAgentTokenTx(tx *sql.Tx, clientID uint32, tokenHash, tokenEnc string, ownerUserID int64, now time.Time) (*Token, error) {
+	t := &Token{
+		Name:        "agent-token",
+		SecretHash:  tokenHash,
+		SecretEnc:   tokenEnc,
+		ClientID:    sql.NullInt64{Int64: int64(clientID), Valid: true},
+		OwnerUserID: ownerUserID,
+		Status:      "active",
+		CreatedAt:   now,
+	}
+	res, err := tx.Exec(`INSERT INTO tokens(name,secret_hash,secret_enc,client_id,owner_user_id,expires_at,status,created_at)
+		VALUES(?,?,?,?,?,?,?,?)`, t.Name, t.SecretHash, t.SecretEnc, t.ClientID, t.OwnerUserID, t.ExpiresAt, "active", now)
+	if err != nil {
+		return nil, err
+	}
+	t.ID, _ = res.LastInsertId()
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO token_grants(token_id,user_id) VALUES(?,?)`, t.ID, ownerUserID); err != nil {
+		return nil, err
+	}
 	return t, nil
+}
+
+func tokenByIDTx(tx *sql.Tx, id int64) (*Token, error) {
+	t := &Token{}
+	err := tx.QueryRow(`SELECT id,name,secret_hash,COALESCE(secret_enc,''),client_id,owner_user_id,expires_at,status,created_at FROM tokens WHERE id=?`, id).
+		Scan(&t.ID, &t.Name, &t.SecretHash, &t.SecretEnc, &t.ClientID, &t.OwnerUserID, &t.ExpiresAt, &t.Status, &t.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func tokenByClientTx(tx *sql.Tx, clientID int64) (*Token, error) {
+	t := &Token{}
+	err := tx.QueryRow(`SELECT id,name,secret_hash,COALESCE(secret_enc,''),client_id,owner_user_id,expires_at,status,created_at FROM tokens WHERE client_id=? ORDER BY id LIMIT 1`, clientID).
+		Scan(&t.ID, &t.Name, &t.SecretHash, &t.SecretEnc, &t.ClientID, &t.OwnerUserID, &t.ExpiresAt, &t.Status, &t.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// OwnerUserID returns the administrator that owns agent-created records.
+func (s *Store) OwnerUserID() (int64, error) {
+	var id int64
+	err := s.db.QueryRow(`SELECT id FROM users ORDER BY CASE role WHEN 'admin' THEN 0 ELSE 1 END, id LIMIT 1`).Scan(&id)
+	return id, err
 }
 
 // ValidToken checks that a token registered by an Agent is active and bound to
@@ -363,8 +520,8 @@ func (s *Store) ValidToken(hash string, clientID uint32, userID int64) (*Token, 
 	return t, nil
 }
 
-// ValidTokenForVisitor validates a self-reported token for visitor pairing
-// without restricting which authenticated user may use it.
+// ValidTokenForVisitor is retained for legacy callers; new pairing resolves
+// the client by host_id first and then calls ValidToken.
 func (s *Store) ValidTokenForVisitor(hash string, userID int64) (*Token, error) {
 	t, err := s.TokenByHash(hash)
 	if err != nil {
@@ -394,7 +551,7 @@ func (s *Store) TokenAllowedForClient(hash string, clientID uint32) (*Token, err
 }
 
 func (s *Store) ListTokens() ([]Token, error) {
-	rows, err := s.db.Query(`SELECT id,name,secret_hash,client_id,owner_user_id,expires_at,status,created_at FROM tokens ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id,name,secret_hash,COALESCE(secret_enc,''),client_id,owner_user_id,expires_at,status,created_at FROM tokens ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -402,7 +559,7 @@ func (s *Store) ListTokens() ([]Token, error) {
 	out := make([]Token, 0)
 	for rows.Next() {
 		var t Token
-		if err := rows.Scan(&t.ID, &t.Name, &t.SecretHash, &t.ClientID, &t.OwnerUserID, &t.ExpiresAt, &t.Status, &t.CreatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &t.SecretHash, &t.SecretEnc, &t.ClientID, &t.OwnerUserID, &t.ExpiresAt, &t.Status, &t.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -437,6 +594,7 @@ func (s *Store) SetTokenGrants(tokenID int64, userIDs []int64) error {
 type Client struct {
 	ID        int64         `json:"id"`
 	UserID    int64         `json:"user_id"`
+	HostID    string        `json:"host_id"`
 	Name      string        `json:"name"`
 	OS        string        `json:"os"`
 	Arch      string        `json:"arch"`
@@ -453,8 +611,8 @@ func (s *Store) UpsertClient(c *Client) error {
 	var existing int64
 	err := s.db.QueryRow(`SELECT id FROM clients WHERE name=? AND user_id=?`, c.Name, c.UserID).Scan(&existing)
 	if err == sql.ErrNoRows {
-		res, err := s.db.Exec(`INSERT INTO clients(user_id,name,os,arch,version,token_id,status,last_seen,last_ip,created_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?)`, c.UserID, c.Name, c.OS, c.Arch, c.Version, c.TokenID, "online", now, c.LastIP, now)
+		res, err := s.db.Exec(`INSERT INTO clients(user_id,host_id,name,os,arch,version,token_id,status,last_seen,last_ip,created_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?)`, c.UserID, nullIfEmpty(c.HostID), c.Name, c.OS, c.Arch, c.Version, c.TokenID, "online", now, c.LastIP, now)
 		if err != nil {
 			return err
 		}
@@ -465,15 +623,25 @@ func (s *Store) UpsertClient(c *Client) error {
 		return err
 	}
 	c.ID = existing
-	_, err = s.db.Exec(`UPDATE clients SET os=?,arch=?,version=?,token_id=?,status='online',last_seen=?,last_ip=? WHERE id=?`,
-		c.OS, c.Arch, c.Version, c.TokenID, now, c.LastIP, c.ID)
+	_, err = s.db.Exec(`UPDATE clients SET host_id=?,os=?,arch=?,version=?,token_id=?,status='online',last_seen=?,last_ip=? WHERE id=?`,
+		nullIfEmpty(c.HostID), c.OS, c.Arch, c.Version, c.TokenID, now, c.LastIP, c.ID)
 	return err
 }
 
 func (s *Store) ClientByID(id int64) (*Client, error) {
 	c := &Client{}
-	err := s.db.QueryRow(`SELECT id,user_id,name,os,arch,version,token_id,status,last_seen,last_ip,created_at FROM clients WHERE id=?`, id).
-		Scan(&c.ID, &c.UserID, &c.Name, &c.OS, &c.Arch, &c.Version, &c.TokenID, &c.Status, &c.LastSeen, &c.LastIP, &c.CreatedAt)
+	err := s.db.QueryRow(`SELECT id,user_id,COALESCE(host_id,''),name,COALESCE(os,''),COALESCE(arch,''),COALESCE(version,''),token_id,status,last_seen,COALESCE(last_ip,''),created_at FROM clients WHERE id=?`, id).
+		Scan(&c.ID, &c.UserID, &c.HostID, &c.Name, &c.OS, &c.Arch, &c.Version, &c.TokenID, &c.Status, &c.LastSeen, &c.LastIP, &c.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (s *Store) ClientByHostID(hostID string) (*Client, error) {
+	c := &Client{}
+	err := s.db.QueryRow(`SELECT id,user_id,COALESCE(host_id,''),name,COALESCE(os,''),COALESCE(arch,''),COALESCE(version,''),token_id,status,last_seen,COALESCE(last_ip,''),created_at FROM clients WHERE host_id=?`, hostID).
+		Scan(&c.ID, &c.UserID, &c.HostID, &c.Name, &c.OS, &c.Arch, &c.Version, &c.TokenID, &c.Status, &c.LastSeen, &c.LastIP, &c.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -481,7 +649,7 @@ func (s *Store) ClientByID(id int64) (*Client, error) {
 }
 
 func (s *Store) ListClients() ([]Client, error) {
-	rows, err := s.db.Query(`SELECT id,user_id,name,os,arch,version,token_id,status,last_seen,last_ip,created_at FROM clients ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id,user_id,COALESCE(host_id,''),name,COALESCE(os,''),COALESCE(arch,''),COALESCE(version,''),token_id,status,last_seen,COALESCE(last_ip,''),created_at FROM clients ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -489,7 +657,7 @@ func (s *Store) ListClients() ([]Client, error) {
 	out := make([]Client, 0)
 	for rows.Next() {
 		var c Client
-		if err := rows.Scan(&c.ID, &c.UserID, &c.Name, &c.OS, &c.Arch, &c.Version, &c.TokenID, &c.Status, &c.LastSeen, &c.LastIP, &c.CreatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.UserID, &c.HostID, &c.Name, &c.OS, &c.Arch, &c.Version, &c.TokenID, &c.Status, &c.LastSeen, &c.LastIP, &c.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -775,6 +943,13 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func nullIfEmpty(s string) any {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return s
 }
 
 func authNewPepper() (string, error) {

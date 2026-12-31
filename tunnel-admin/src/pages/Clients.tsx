@@ -13,6 +13,9 @@ export default function Clients({ canEdit, notify }: PageProps) {
   const [open, setOpen] = useState<number | null>(null)
   const [services, setServices] = useState<Service[]>([])
   const [routes, setRoutes] = useState<Route[]>([])
+  const [tokens, setTokens] = useState<Record<number, string>>({})
+  const [revealed, setRevealed] = useState<number | null>(null)
+  const [loadingToken, setLoadingToken] = useState<number | null>(null)
 
   const load = useCallback(() => {
     Promise.all([api.clients(), api.visitors()])
@@ -48,6 +51,20 @@ export default function Clients({ canEdit, notify }: PageProps) {
     try { await fn(); notify(msg); load() } catch (e) { notify((e as Error).message, true) }
   }
 
+  const viewToken = async (id: number) => {
+    if (tokens[id]) { setRevealed(revealed === id ? null : id); return }
+    setLoadingToken(id)
+    try {
+      const d = await api.clientToken(id)
+      setTokens((m) => ({ ...m, [id]: d.token }))
+      setRevealed(id)
+    } catch (e) {
+      notify((e as Error).message, true)
+    } finally {
+      setLoadingToken(null)
+    }
+  }
+
   return (
     <div className="card">
       <div className="tabs">
@@ -64,22 +81,42 @@ export default function Clients({ canEdit, notify }: PageProps) {
           <div className="card-head">
             <h3>被控端客户端</h3>
             <div className="row">
-              <span className="muted">点击「详情」查看该客户端注册的服务与主机代理网段（每 10 秒自动刷新）</span>
+              <span className="muted">点击「详情」查看该客户端注册的服务与主机代理网段；点击「查看 Token」可查看并复制配对凭据（每 10 秒自动刷新）</span>
               <button className="btn sm" onClick={refresh}>刷新</button>
             </div>
           </div>
           <div className="table-wrap">
             <table>
-              <thead><tr><th>ID</th><th>名称</th><th>系统 / 架构</th><th>状态</th><th>Token</th><th>最近上线</th><th>来源 IP</th><th>操作</th></tr></thead>
+              <thead><tr><th>ID</th><th>主机ID</th><th>名称</th><th>系统 / 架构</th><th>状态</th><th>配对 Token</th><th>最近上线</th><th>来源 IP</th><th>操作</th></tr></thead>
               <tbody>
                 {clients.map((c) => (
                   <Fragment key={c.id}>
                     <tr>
                       <td className="mono">{c.id}</td>
+                      <td className="mono">
+                        {c.host_id ? (
+                          <div className="row">
+                            <span>{c.host_id}</span>
+                            <button className="btn sm" onClick={() => { navigator.clipboard?.writeText(c.host_id); notify('主机ID已复制') }}>复制</button>
+                          </div>
+                        ) : '—'}
+                      </td>
                       <td>{c.name}</td>
                       <td className="mono">{c.os} / {c.arch}</td>
                       <td><span className={`badge ${c.status === 'online' ? 'ok' : 'off'}`}>{c.status}</span></td>
-                      <td className="mono">{c.token_id?.Valid ? `#${c.token_id.Int64}` : '—'}</td>
+                      <td>
+                        {revealed === c.id && tokens[c.id] ? (
+                          <div className="row">
+                            <span className="mono" style={{ wordBreak: 'break-all', maxWidth: 220 }}>{tokens[c.id]}</span>
+                            <button className="btn sm" onClick={() => { navigator.clipboard?.writeText(tokens[c.id]); notify('Token已复制') }}>复制</button>
+                            <button className="btn sm" onClick={() => setRevealed(null)}>隐藏</button>
+                          </div>
+                        ) : canEdit ? (
+                          <button className="btn sm" onClick={() => viewToken(c.id)} disabled={loadingToken === c.id}>
+                            {loadingToken === c.id ? '加载中...' : '查看 Token'}
+                          </button>
+                        ) : <span className="muted">无权限</span>}
+                      </td>
                       <td className="mono">{c.last_seen?.Valid ? fmtTime(c.last_seen.Time) : '—'}</td>
                       <td className="mono">{c.last_ip || '—'}</td>
                       <td>
@@ -94,7 +131,7 @@ export default function Clients({ canEdit, notify }: PageProps) {
                     </tr>
                     {open === c.id && (
                       <tr key={`${c.id}-detail`}>
-                        <td colSpan={8} style={{ background: '#f8fafc' }}>
+                        <td colSpan={9} style={{ background: '#f8fafc' }}>
                           <div className="grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
                             <div>
                               <strong>暴露服务（{services.length}）</strong>

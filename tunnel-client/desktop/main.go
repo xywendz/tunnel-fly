@@ -30,6 +30,7 @@ func main() {
 	sysSvc := &SystemService{}
 	agentSvc := &AgentService{}
 	visitorSvc := &VisitorService{}
+	fileSvc := &FileTransferService{}
 	updateSvc := &UpdateService{}
 
 	app := application.New(application.Options{
@@ -39,6 +40,7 @@ func main() {
 			application.NewService(sysSvc),
 			application.NewService(agentSvc),
 			application.NewService(visitorSvc),
+			application.NewService(fileSvc),
 			application.NewService(updateSvc),
 		},
 		Assets: application.AssetOptions{
@@ -53,9 +55,11 @@ func main() {
 	agentSvc.setSystem(sysSvc)
 	visitorSvc.setApp(app)
 	visitorSvc.setSystem(sysSvc)
-	sysSvc.onLogin = agentSvc.startAfterLogin
-	sysSvc.onLogout = agentSvc.Stop
+	fileSvc.setApp(app)
+	fileSvc.setVisitor(visitorSvc)
+	sysSvc.onServerChanged = agentSvc.Restart
 	sysSvc.Load()
+	agentSvc.AutoStart()
 
 	// GitHub Releases auto-update: check once shortly after startup, then every
 	// 6 hours. Manual checks from the UI / tray share the same updater instance.

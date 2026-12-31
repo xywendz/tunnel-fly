@@ -26,7 +26,7 @@ func main() {
 	}
 	a.Start()
 	slog.Info("tunnel agent starting (connection established asynchronously; check logs for login/connect errors)",
-		"server", cfg.Server.Address, "client", cfg.Client.Name)
+		"server", cfg.Server.Address, "client", cfg.Client.Name, "host_id", a.HostID())
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
 	<-ch

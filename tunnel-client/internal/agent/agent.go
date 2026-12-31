@@ -24,7 +24,8 @@ import (
 	"tunnel-client/internal/transport"
 )
 
-const agentVersion = "0.2.0"
+// agentVersion is injected at build time via -ldflags "-X tunnel-client/internal/agent.agentVersion=...".
+var agentVersion = "0.2.0"
 
 // Agent is the single controlled-end instance running on this client.
 type Agent struct {
@@ -39,15 +40,21 @@ type Agent struct {
 	sess   *yamux.Session
 	ctrl   net.Conn
 
-	clientID atomic.Uint32
+	clientID  atomic.Uint32
 	connected atomic.Bool // true once HELLO_ACK was received; consumed by run() on disconnect
-	errMu    sync.RWMutex
-	lastErr  string
-	regMu    sync.RWMutex
-	routes   map[string]protocol.Route
-	services map[string]protocol.Service
-	routeIDs map[string]uint32
-	svcIDs   map[string]uint32
+	errMu     sync.RWMutex
+	lastErr   string
+	regMu     sync.RWMutex
+	routes    map[string]protocol.Route
+	services  map[string]protocol.Service
+	routeIDs  map[string]uint32
+	svcIDs    map[string]uint32
+
+	fileTransfer FileTransferConfig
+
+	hostID    string
+	token     string
+	stateFile string
 }
 
 // New validates the configuration and constructs an Agent.
@@ -62,11 +69,9 @@ func New(cfg *Config) (*Agent, error) {
 	if c.Server.Address == "" {
 		return nil, errors.New("server.address is required")
 	}
-	if c.Auth.Username == "" || c.Auth.Password == "" {
-		return nil, errors.New("auth.username and auth.password are required")
-	}
-	if c.Auth.Token == "" {
-		return nil, errors.New("auth.token is required")
+	hostID, token, stateFile, err := resolveIdentity(&c)
+	if err != nil {
+		return nil, err
 	}
 	var caPEM []byte
 	if c.Server.CACert != "" {
@@ -81,16 +86,30 @@ func New(cfg *Config) (*Agent, error) {
 		return nil, err
 	}
 	return &Agent{
-		cfg:      &c,
-		logger:   slog.Default(),
-		tlsCfg:   tlsCfg,
-		stopCh:   make(chan struct{}),
-		routes:   make(map[string]protocol.Route),
-		services: make(map[string]protocol.Service),
-		routeIDs: make(map[string]uint32),
-		svcIDs:   make(map[string]uint32),
+		cfg:          &c,
+		logger:       slog.Default(),
+		tlsCfg:       tlsCfg,
+		stopCh:       make(chan struct{}),
+		routes:       make(map[string]protocol.Route),
+		services:     make(map[string]protocol.Service),
+		routeIDs:     make(map[string]uint32),
+		svcIDs:       make(map[string]uint32),
+		fileTransfer: c.FileTransfer,
+		hostID:       hostID,
+		token:        token,
+		stateFile:    stateFile,
 	}, nil
 }
+
+// HostID returns the controlled-end host identifier reported to the server.
+func (a *Agent) HostID() string { return a.hostID }
+
+// Token returns the pairing token reported to the server.
+func (a *Agent) Token() string { return a.token }
+
+// StateFile returns the identity state file path, or "" when the identity was
+// supplied explicitly and never persisted by the agent.
+func (a *Agent) StateFile() string { return a.stateFile }
 
 // writeControl serializes a complete length-prefixed control frame.
 func (a *Agent) writeControl(ctrl net.Conn, msg protocol.Message) error {
@@ -159,6 +178,7 @@ func (a *Agent) WaitConnected(timeout time.Duration) error {
 
 // Start launches the connection/reconnect loop in the background.
 func (a *Agent) Start() {
+	a.logger.Info("被控端启动", "host_id", a.hostID, "server", a.cfg.Server.Address, "state_file", a.stateFile)
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
@@ -251,9 +271,8 @@ func (a *Agent) stopped() bool {
 
 func (a *Agent) login() (string, error) {
 	body, err := json.Marshal(map[string]string{
-		"username":    a.cfg.Auth.Username,
-		"password":    a.cfg.Auth.Password,
-		"token":       a.cfg.Auth.Token,
+		"host_id":     a.hostID,
+		"token":       a.token,
 		"client_name": a.cfg.Client.Name,
 		"os":          runtime.GOOS,
 		"arch":        runtime.GOARCH,
@@ -273,6 +292,7 @@ func (a *Agent) login() (string, error) {
 		Code    uint32 `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
+			HostID      string `json:"host_id"`
 			ClientID    uint32 `json:"client_id"`
 			AccessToken string `json:"access_token"`
 		} `json:"data"`
@@ -287,7 +307,7 @@ func (a *Agent) login() (string, error) {
 }
 
 func (a *Agent) connectOnce() (retErr error) {
-	a.logger.Info("被控端正在连接服务端", "server", a.cfg.Server.Address)
+	a.logger.Info("被控端正在连接服务端", "server", a.cfg.Server.Address, "host_id", a.hostID)
 	jwt, err := a.login()
 	if err != nil {
 		a.setLastError(err)
@@ -359,7 +379,7 @@ func (a *Agent) connectOnce() (retErr error) {
 	}
 	a.connected.Store(true)
 	a.setLastError(nil)
-	a.logger.Info("被控端已连接服务端", "client_id", a.clientID.Load(), "server", a.cfg.Server.Address)
+	a.logger.Info("被控端已连接服务端", "client_id", a.clientID.Load(), "host_id", a.hostID, "server", a.cfg.Server.Address)
 
 	hb := a.cfg.Client.HeartbeatInterval
 	a.initRegistrations(ctrl)
@@ -486,6 +506,24 @@ func (a *Agent) handleStream(stream net.Conn) {
 		a.logger.Warn("被控端拒绝业务流（ClientID 不匹配）", "request_id", h.RequestID, "dst", h.DestAddr(), "port", h.DstPort)
 		return
 	}
+	if h.Protocol == protocol.ProtoFileTransfer || h.IsFileTransfer() {
+		if !h.IsFileTransfer() || h.Protocol != protocol.ProtoFileTransfer || h.IsRouteMode() || h.ServiceID != 0 {
+			_ = protocol.WriteAck(stream, protocol.ErrProtoMismatch)
+			a.logger.Warn("被控端拒绝文件流（头部组合非法）", "request_id", h.RequestID, "proto", h.Protocol, "flags", h.Flags)
+			return
+		}
+		if !a.fileTransfer.IsEnabled() {
+			_ = protocol.WriteAck(stream, protocol.ErrFileDisabled)
+			a.logger.Warn("被控端拒绝文件流（文件接收已禁用）", "request_id", h.RequestID)
+			return
+		}
+		if err := protocol.WriteAck(stream, 0); err != nil {
+			a.logger.Warn("被控端文件流确认失败", "request_id", h.RequestID, "err", err)
+			return
+		}
+		a.handleFileTransfer(stream, h)
+		return
+	}
 	var target string
 	var idle time.Duration
 	if h.IsRouteMode() {
@@ -601,10 +639,10 @@ func (a *Agent) reportStream(h *protocol.StreamHeader, in, out int64) {
 		return
 	}
 	_ = a.writeControl(ctrl, protocol.Message{
-		Type:      "STREAM_REPORT",
-		RequestID: h.RequestID,
-		BytesIn:   in,
-		BytesOut:  out,
+		Type:       "STREAM_REPORT",
+		RequestID:  h.RequestID,
+		BytesIn:    in,
+		BytesOut:   out,
 		DurationMs: 0,
 	})
 }

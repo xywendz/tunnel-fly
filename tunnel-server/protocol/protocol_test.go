@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -70,5 +71,69 @@ func TestControlMessageRoundTrip(t *testing.T) {
 	}
 	if got.Type != want.Type || len(got.Routes) != 1 || got.Routes[0].RouteID != 9 {
 		t.Fatalf("control msg mismatch: %+v", got)
+	}
+}
+
+func TestFileTransferHeaderAndControlFields(t *testing.T) {
+	h := StreamHeader{Protocol: ProtoFileTransfer, Flags: FlagFileTransfer, RequestID: 77, ClientID: 5}
+	buf, err := h.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeHeader(buf[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.IsFileTransfer() || got.IsRouteMode() || got.Protocol != ProtoFileTransfer || got.ClientID != 5 {
+		t.Fatalf("file transfer header mismatch: %+v", got)
+	}
+	var b bytes.Buffer
+	want := Message{Type: "FILE_OFFER", TransferID: "t-1", FileName: "a.bin", FileSize: 123, SHA256: "abc", SavedPath: "/tmp/a.bin"}
+	if err := WriteMessage(&b, want); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := ReadMessage(&b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.TransferID != want.TransferID || msg.FileName != want.FileName || msg.FileSize != want.FileSize || msg.SHA256 != want.SHA256 || msg.SavedPath != want.SavedPath {
+		t.Fatalf("file transfer message mismatch: %+v", msg)
+	}
+	if ErrorMessage(ErrFileChecksum) == "internal error" || ErrorMessage(ErrFileTooLarge) == "internal error" {
+		t.Fatal("file transfer error messages not mapped")
+	}
+}
+
+func TestHostIDAndAgentToken(t *testing.T) {
+	id, err := NewHostID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ValidHostID(id) {
+		t.Fatalf("generated host id invalid: %q", id)
+	}
+	// Normalization accepts lowercase, missing prefix and missing dashes.
+	raw := strings.ToLower(strings.TrimPrefix(id, "HOST-"))
+	raw = strings.ReplaceAll(raw, "-", "")
+	got, err := NormalizeHostID(raw)
+	if err != nil || got != id {
+		t.Fatalf("normalize %q = %q err=%v, want %q", raw, got, err, id)
+	}
+	if _, err := NormalizeHostID("HOST-1234"); err == nil {
+		t.Fatal("short host id accepted")
+	}
+	if _, err := NormalizeHostID("HOST-ZZZZ-ZZZZ-ZZZZ-ZZZZ"); err == nil {
+		t.Fatal("non-hex host id accepted")
+	}
+	if _, err := NormalizeHostID(""); err == nil {
+		t.Fatal("empty host id accepted")
+	}
+
+	tok, err := NewAgentToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(tok, "tkn_") || len(tok) != len("tkn_")+32 {
+		t.Fatalf("unexpected generated token: %q", tok)
 	}
 }

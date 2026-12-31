@@ -20,7 +20,7 @@ TunnelFly Web 管理控制台：独立 React + TypeScript + Vite SPA，由 nginx
 | 审计日志 Audit | 连接/拒绝/流量审计记录（可调条数） | 查看 | 查看 |
 | 系统设置 Settings | 服务端设置项读写 | 查看 | 可保存设置 |
 
-服务端 `s.admin` 中间件与前端 `isAdmin()` 均将 `admin` 与 `operator` 视为管理角色；`user` 仅能调用 `s.auth` 只读接口。密码在服务端由 Argon2id 保护，配对 token 由被控端 Agent 自行设置并上报，服务端仅保存哈希。
+服务端 `s.admin` 中间件与前端 `isAdmin()` 均将 `admin` 与 `operator` 视为管理角色；`user` 仅能调用 `s.auth` 只读接口。密码在服务端由 Argon2id 保护，配对 token 由被控端在配置文件中配置并上报，服务端保存主机域分离哈希与可逆密文（仅 admin/operator 可查看，记审计）。
 
 ## 二、架构设计
 
@@ -57,4 +57,4 @@ Docker 部署（在仓库根目录）：
 docker compose up -d --build   # tunnel-admin 暴露宿主机 8080，同源反代 tunnel-server:8443
 ```
 
-首次使用请用 `tunnel-server/config.yml` 中的 `admin_user` / `admin_password` 登录，然后在「用户管理」创建 `operator` / `user` 账号。配对 token 由被控端 Agent 自行设置并上报服务端，管理端不再签发 token。
+首次使用请用 `tunnel-server/config.yml` 中的 `admin_user` / `admin_password` 登录，然后在「用户管理」创建 `operator` / `user` 账号。被控端 Agent 只需配置服务端地址与配对 token（未配置 token 启动报错），首次启动自动生成主机ID并上报；管理端「客户端」页展示主机ID，并可点击「查看 Token」（admin/operator 权限，查看记审计）复制后交给访问端使用。

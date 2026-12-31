@@ -15,14 +15,14 @@ func TestConfigRoundTripSingleEndAndVisitorTargets(t *testing.T) {
 	t.Setenv("APPDATA", t.TempDir())
 	sys := SystemConfig{ServerAddress: "wss://example.com:8443", Remember: true, Username: "alice", Password: "user-pass"}
 	end := ControlledEnd{
-		Name: "office", Token: "secret-token-1",
+		Name: "office", HostID: "HOST-1111-2222-3333-4444", Token: "secret-token-1",
 		Routes: []protocol.Route{{Name: "lan", CIDR: "192.168.1.0/24", PortPolicy: "all", Enabled: true}},
 	}
 	targets := VisitorTargets{
 		Selected: "v2",
 		Targets: []VisitorTarget{
-			{ID: "v1", Name: "办公室", Token: "visitor-token-1"},
-			{ID: "v2", Name: "家里", Token: "visitor-token-2"},
+			{ID: "v1", Name: "办公室", HostID: "HOST-1111-2222-3333-4444", Token: "visitor-token-1"},
+			{ID: "v2", Name: "家里", HostID: "HOST-5555-6666-7777-8888", Token: "visitor-token-2"},
 		},
 	}
 	vis := defaultVisitorConfig()
@@ -43,15 +43,15 @@ func TestConfigRoundTripSingleEndAndVisitorTargets(t *testing.T) {
 	if gotSys.ServerAddress != sys.ServerAddress || gotPass != "user-pass" || gotSys.Password != "user-pass" || !gotSys.Remember {
 		t.Fatalf("system/credentials mismatch: %+v pass=%q", gotSys, gotPass)
 	}
-	if gotEnd.Name != "office" || gotEnd.Token != "secret-token-1" || len(gotEnd.Routes) != 1 {
+	if gotEnd.Name != "office" || gotEnd.HostID != "HOST-1111-2222-3333-4444" || gotEnd.Token != "secret-token-1" || len(gotEnd.Routes) != 1 {
 		t.Fatalf("end mismatch: %+v", gotEnd)
 	}
 	if gotVis.Mode != vis.Mode || gotVis.MTU != vis.MTU {
 		t.Fatalf("visitor mismatch: %+v", gotVis)
 	}
 	if gotTargets.Selected != "v2" || len(gotTargets.Targets) != 2 ||
-		gotTargets.Targets[0].Name != "办公室" || gotTargets.Targets[0].Token != "visitor-token-1" ||
-		gotTargets.Targets[1].Token != "visitor-token-2" {
+		gotTargets.Targets[0].Name != "办公室" || gotTargets.Targets[0].HostID != "HOST-1111-2222-3333-4444" || gotTargets.Targets[0].Token != "visitor-token-1" ||
+		gotTargets.Targets[1].HostID != "HOST-5555-6666-7777-8888" || gotTargets.Targets[1].Token != "visitor-token-2" {
 		t.Fatalf("visitor targets mismatch: %+v", gotTargets)
 	}
 }

@@ -160,14 +160,16 @@ loop:
 }
 
 type controller struct {
-	mu       sync.Mutex
-	path     string
-	engine   *visitor.Engine
-	cfg      *visitor.Config
-	raw      *ipc.Config
-	logs     *ipc.LogSink
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	mu          sync.Mutex
+	path        string
+	engine      *visitor.Engine
+	cfg         *visitor.Config
+	raw         *ipc.Config
+	logs        *ipc.LogSink
+	stopCh      chan struct{}
+	stopOnce    sync.Once
+	transferSeq uint64
+	transfer    *fileTransferTask
 }
 
 func newController(path string) *controller {
@@ -186,6 +188,7 @@ func (c *controller) shutdown() {
 	slog.Info("特权服务正在停止")
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.cancelActiveTransferLocked()
 	if c.engine != nil {
 		_ = c.engine.Stop()
 		c.engine = nil
@@ -203,6 +206,7 @@ func (c *controller) startFromConfigFile() (ipc.Response, error) {
 func (c *controller) startConfig(cfg *visitor.Config, raw *ipc.Config) ipc.Response {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.cancelActiveTransferLocked()
 	if c.engine != nil {
 		_ = c.engine.Stop()
 		c.engine = nil
@@ -258,7 +262,7 @@ func (c *controller) routesLocked() []protocol.Route {
 	return c.engine.Routes()
 }
 
-func (c *controller) handle(req ipc.Request) ipc.Response {
+func (c *controller) handle(req ipc.Request, openFile ipc.FileOpener) ipc.Response {
 	switch req.Action {
 	case "status":
 		c.mu.Lock()
@@ -285,12 +289,19 @@ func (c *controller) handle(req ipc.Request) ipc.Response {
 	case "stop":
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		c.cancelActiveTransferLocked()
 		if c.engine != nil {
 			_ = c.engine.Stop()
 			c.engine = nil
 			slog.Info("访问端代理已停止")
 		}
 		return c.response(req, ipc.Response{OK: true, Message: "stopped", Status: c.statusLocked()})
+	case "send_file":
+		return c.startFileTransfer(req, openFile)
+	case "file_status":
+		return c.fileTransferStatus(req)
+	case "cancel_file":
+		return c.cancelFileTransfer(req)
 	case "cleanup_routes":
 		if err := visitor.CleanupRoutesFromFile(); err != nil {
 			return c.response(req, ipc.Response{OK: false, Message: err.Error()})

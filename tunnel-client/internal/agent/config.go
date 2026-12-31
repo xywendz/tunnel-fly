@@ -20,20 +20,23 @@ type Config struct {
 		CACert             string `yaml:"ca_file,omitempty"`
 		InsecureSkipVerify bool   `yaml:"insecure_skip_verify,omitempty"`
 	} `yaml:"server"`
-	Auth struct {
-		Username string `yaml:"username"`
-		Password string `yaml:"password"`
-		Token    string `yaml:"token"`
-	} `yaml:"auth"`
 	Client struct {
-		Name              string        `yaml:"name"`
+		Name string `yaml:"name"`
+		// HostID and Token identify this controlled end. When empty they are
+		// generated on first start and persisted to StateFile (or the default
+		// state path); both may also be supplied explicitly.
+		HostID            string        `yaml:"host_id,omitempty"`
+		Token             string        `yaml:"token,omitempty"`
+		StateFile         string        `yaml:"state_file,omitempty"`
 		HeartbeatInterval time.Duration `yaml:"heartbeat_interval"`
 		ReconnectMin      time.Duration `yaml:"reconnect_min"`
 		ReconnectMax      time.Duration `yaml:"reconnect_max"`
 	} `yaml:"client"`
 	Services []protocol.Service `yaml:"services"`
 	Routes   []protocol.Route   `yaml:"routes"`
-	Logging  struct {
+	// FileTransfer configures inbound file pushes from paired visitors.
+	FileTransfer FileTransferConfig `yaml:"file_transfer"`
+	Logging      struct {
 		Level string `yaml:"level"`
 		File  string `yaml:"file"`
 	} `yaml:"logging"`
@@ -50,10 +53,10 @@ func expandEnv(s string) string {
 
 func (c *Config) normalize() error {
 	c.Server.Address = strings.TrimSpace(expandEnv(c.Server.Address))
-	c.Auth.Username = strings.TrimSpace(expandEnv(c.Auth.Username))
-	c.Auth.Password = expandEnv(c.Auth.Password)
-	c.Auth.Token = strings.TrimSpace(expandEnv(c.Auth.Token))
 	c.Client.Name = strings.TrimSpace(expandEnv(c.Client.Name))
+	c.Client.HostID = strings.TrimSpace(expandEnv(c.Client.HostID))
+	c.Client.Token = strings.TrimSpace(expandEnv(c.Client.Token))
+	c.Client.StateFile = strings.TrimSpace(expandEnv(c.Client.StateFile))
 	if c.Client.Name == "" {
 		c.Client.Name, _ = os.Hostname()
 	}
@@ -84,6 +87,9 @@ func (c *Config) normalize() error {
 		if c.Services[i].Protocol == "" {
 			c.Services[i].Protocol = "raw_tcp"
 		}
+	}
+	if err := c.FileTransfer.normalize(); err != nil {
+		return err
 	}
 	return nil
 }

@@ -41,10 +41,10 @@ export default function Dashboard({ notify }: PageProps) {
           <span className="muted">服务端中心路由 · 本期不支持 FTP，文件传输请用 SFTP</span>
         </div>
         <ol style={{ margin: 0, paddingLeft: 20, color: '#334155' }}>
-          <li>在「用户管理」创建登录账号；客户端通过用户名和密码登录服务端即可使用服务，无需管理端签发 token。</li>
-          <li>被控端 Agent 自行设置配对 token（可手填或一键生成）并上报服务端，同时注册内网网段；上线后可在「客户端」页查看。</li>
-          <li>访问端 Visitor 使用任意已登录账号并输入同一个配对 token，即可连接到对应被控端；可用浏览器/SSH 访问其网段 IP，或配置本地监听端口。</li>
-          <li>配对 token 先到先得，同一个 token 只能绑定一个被控端；可在「审计日志」查看连接记录。</li>
+          <li>在「用户管理」创建访问端登录账号；被控端 Agent 无需账号密码，只需在配置文件中填写服务端地址与配对 token（未配置 token 启动报错），主机ID 自动生成并打印在启动日志中。</li>
+          <li>被控端上线时自动上报主机ID 与配对 token 并注册内网网段；上线后可在「客户端」页查看主机ID 与配对 token（仅 admin/operator 可查看 Token，查看记审计）。</li>
+          <li>访问端 Visitor 使用任意已登录账号并输入目标主机ID 与配对 token，即可连接到对应被控端；可用浏览器/SSH 访问其网段 IP，或配置本地监听端口。</li>
+          <li>同一主机ID 只能绑定一个配对 token，同一 token 字符串可用于不同主机（按主机ID域分离）；可在「审计日志」查看连接记录。</li>
         </ol>
       </div>
 

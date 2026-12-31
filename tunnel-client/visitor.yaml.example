@@ -1,9 +1,10 @@
 server:
   address: "wss://tunnel.example.com:443"
 auth:
-  username: "ops"
+  host_id: "HOST-1A2B-3C4D-5E6F-7A8B"   # 目标被控端的主机ID（管理端客户端页可查看）
+  username: "ops"                      # 访问端登录用户账号
   password: "${TUNNEL_PASSWORD}"
-  token: "${TUNNEL_TOKEN}"
+  token: "${TUNNEL_TOKEN}"             # 目标被控端的配对 token（管理端可查看）
 mode: "host_proxy"
 tun:
   name: "tunnel-fly"

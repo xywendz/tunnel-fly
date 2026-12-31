@@ -49,7 +49,9 @@ export function GetVisitorTargets() {
 }
 
 /**
- * Load restores persisted settings into memory.
+ * Load restores persisted settings (including the locally saved user
+ * credentials) into memory. The GUI uses them to log in automatically so the
+ * agent and visitor pages never need a second address or login form.
  * @returns {$CancellablePromise<$models.SystemConfig>}
  */
 export function Load() {
@@ -59,8 +61,8 @@ export function Load() {
 }
 
 /**
- * Login authenticates the user against the configured server. It is a user
- * login action, independent of any controlled-end token.
+ * Login authenticates the user against the configured server and keeps the
+ * username/password locally (DPAPI-encrypted) so future starts log in silently.
  * @param {string} username
  * @param {string} password
  * @returns {$CancellablePromise<$models.LoginResult>}
@@ -72,7 +74,9 @@ export function Login(username, password) {
 }
 
 /**
- * Logout clears the in-memory user session.
+ * Logout clears the runtime user session. The locally saved credentials stay
+ * so the next start can log in silently; the controlled-end agent keeps
+ * running because it no longer depends on a user login.
  * @returns {$CancellablePromise<void>}
  */
 export function Logout() {
@@ -80,7 +84,9 @@ export function Logout() {
 }
 
 /**
- * Save persists system settings (server address / TLS / remember preference).
+ * Save persists system settings (server address / locally saved credentials).
+ * Changing the server address invalidates the runtime session; the GUI will
+ * re-authenticate automatically using the saved credentials.
  * @param {$models.SystemConfig} sys
  * @returns {$CancellablePromise<void>}
  */
