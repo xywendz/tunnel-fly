@@ -86,14 +86,14 @@ export default function Clients({ canEdit, notify }: PageProps) {
             </div>
           </div>
           <div className="table-wrap">
-            <table>
+            <table className="resp">
               <thead><tr><th>ID</th><th>主机ID</th><th>名称</th><th>系统 / 架构</th><th>状态</th><th>配对 Token</th><th>最近上线</th><th>来源 IP</th><th>操作</th></tr></thead>
               <tbody>
                 {clients.map((c) => (
                   <Fragment key={c.id}>
                     <tr>
-                      <td className="mono">{c.id}</td>
-                      <td className="mono">
+                      <td className="mono" data-label="ID">{c.id}</td>
+                      <td className="mono" data-label="主机ID">
                         {c.host_id ? (
                           <div className="row">
                             <span>{c.host_id}</span>
@@ -101,10 +101,10 @@ export default function Clients({ canEdit, notify }: PageProps) {
                           </div>
                         ) : '—'}
                       </td>
-                      <td>{c.name}</td>
-                      <td className="mono">{c.os} / {c.arch}</td>
-                      <td><span className={`badge ${c.status === 'online' ? 'ok' : 'off'}`}>{c.status}</span></td>
-                      <td>
+                      <td data-label="名称">{c.name}</td>
+                      <td className="mono" data-label="系统 / 架构">{c.os} / {c.arch}</td>
+                      <td data-label="状态"><span className={`badge ${c.status === 'online' ? 'ok' : 'off'}`}>{c.status}</span></td>
+                      <td data-label="配对 Token">
                         {revealed === c.id && tokens[c.id] ? (
                           <div className="row">
                             <span className="mono" style={{ wordBreak: 'break-all', maxWidth: 220 }}>{tokens[c.id]}</span>
@@ -117,9 +117,9 @@ export default function Clients({ canEdit, notify }: PageProps) {
                           </button>
                         ) : <span className="muted">无权限</span>}
                       </td>
-                      <td className="mono">{c.last_seen?.Valid ? fmtTime(c.last_seen.Time) : '—'}</td>
-                      <td className="mono">{c.last_ip || '—'}</td>
-                      <td>
+                      <td className="mono" data-label="最近上线">{c.last_seen?.Valid ? fmtTime(c.last_seen.Time) : '—'}</td>
+                      <td className="mono" data-label="来源 IP">{c.last_ip || '—'}</td>
+                      <td data-label="操作">
                         <div className="row">
                           <button className="btn sm" onClick={() => expand(c.id)}>{open === c.id ? '收起' : '详情'}</button>
                           {canEdit && <button className="btn sm" onClick={() => run(() => api.disconnectClient(c.id), '已踢下线')}>强制下线</button>}
@@ -130,9 +130,9 @@ export default function Clients({ canEdit, notify }: PageProps) {
                       </td>
                     </tr>
                     {open === c.id && (
-                      <tr key={`${c.id}-detail`}>
+                      <tr key={`${c.id}-detail`} className="detail-row">
                         <td colSpan={9} style={{ background: '#f8fafc' }}>
-                          <div className="grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
+                          <div className="grid detail-grid">
                             <div>
                               <strong>暴露服务（{services.length}）</strong>
                               {services.length === 0 ? <div className="muted">无</div> : (
@@ -197,20 +197,20 @@ export default function Clients({ canEdit, notify }: PageProps) {
             </div>
           </div>
           <div className="table-wrap">
-            <table>
+            <table className="resp">
               <thead><tr><th>会话 ID</th><th>访问用户</th><th>目标被控端</th><th>Token</th><th>接入方式</th><th>来源 IP</th><th>连接时间</th><th>活跃连接</th><th>操作</th></tr></thead>
               <tbody>
                 {visitors.map((v) => (
                   <tr key={v.id}>
-                    <td className="mono">{v.id}</td>
-                    <td>{v.username || `#${v.user_id}`}</td>
-                    <td>{v.client_name ? `${v.client_name} (#${v.client_id})` : `#${v.client_id}`}</td>
-                    <td className="mono">#{v.token_id}</td>
-                    <td><span className="badge info">{v.access_mode || 'host_proxy'}</span></td>
-                    <td className="mono">{v.remote_ip || '—'}</td>
-                    <td className="mono">{fmtTime(v.started_at)}</td>
-                    <td className="mono">{v.active_streams}</td>
-                    <td>
+                    <td className="mono" data-label="会话 ID">{v.id}</td>
+                    <td data-label="访问用户">{v.username || `#${v.user_id}`}</td>
+                    <td data-label="目标被控端">{v.client_name ? `${v.client_name} (#${v.client_id})` : `#${v.client_id}`}</td>
+                    <td className="mono" data-label="Token">#{v.token_id}</td>
+                    <td data-label="接入方式"><span className="badge info">{v.access_mode || 'host_proxy'}</span></td>
+                    <td className="mono" data-label="来源 IP">{v.remote_ip || '—'}</td>
+                    <td className="mono" data-label="连接时间">{fmtTime(v.started_at)}</td>
+                    <td className="mono" data-label="活跃连接">{v.active_streams}</td>
+                    <td data-label="操作">
                       {canEdit && (
                         <button className="btn sm danger" onClick={() =>
                           run(() => api.disconnectVisitor(v.id), '访问端已断开')

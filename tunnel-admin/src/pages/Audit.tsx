@@ -22,8 +22,8 @@ export default function Audit({ notify }: PageProps) {
       <div className="card-head">
         <h3>审计日志</h3>
         <div className="row">
-          <input style={{ width: 220 }} placeholder="过滤 IP / 动作 / 结果" value={filter} onChange={(e) => setFilter(e.target.value)} />
-          <select style={{ width: 110 }} value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
+          <input className="search-input" placeholder="过滤 IP / 动作 / 结果" value={filter} onChange={(e) => setFilter(e.target.value)} />
+          <select className="limit-select" value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
             <option value={50}>最近 50</option>
             <option value={100}>最近 100</option>
             <option value={500}>最近 500</option>
@@ -33,7 +33,7 @@ export default function Audit({ notify }: PageProps) {
         </div>
       </div>
       <div className="table-wrap">
-        <table>
+        <table className="resp">
           <thead><tr>
             <th>时间</th><th>动作</th><th>结果</th><th>用户 / 客户端</th>
             <th>源地址</th><th>目标地址</th><th>模式 / 协议</th><th>流量 / 耗时</th><th>原因</th>
@@ -41,15 +41,15 @@ export default function Audit({ notify }: PageProps) {
           <tbody>
             {rows.map((e, i) => (
               <tr key={i}>
-                <td className="mono">{e.ts.replace('T', ' ').slice(0, 19)}</td>
-                <td className="mono">{e.action}</td>
-                <td><span className={`badge ${e.result === 'allow' || e.result === 'ok' ? 'ok' : e.result === 'deny' ? 'err' : 'info'}`}>{e.result}</span></td>
-                <td className="mono">U:{nn(e.user_id)} C:{nn(e.client_id)}</td>
-                <td className="mono">{ns(e.src_ip)}:{nn(e.src_port)}</td>
-                <td className="mono">{ns(e.dst_ip)}:{nn(e.dst_port)}</td>
-                <td className="mono">{ns(e.access_mode) || 'service'} / {ns(e.protocol)}</td>
-                <td className="mono">↑{e.bytes_out} ↓{e.bytes_in} / {e.duration_ms}ms</td>
-                <td className="mono">{ns(e.reason)}</td>
+                <td className="mono" data-label="时间">{e.ts.replace('T', ' ').slice(0, 19)}</td>
+                <td className="mono" data-label="动作">{e.action}</td>
+                <td data-label="结果"><span className={`badge ${e.result === 'allow' || e.result === 'ok' ? 'ok' : e.result === 'deny' ? 'err' : 'info'}`}>{e.result}</span></td>
+                <td className="mono" data-label="用户 / 客户端">U:{nn(e.user_id)} C:{nn(e.client_id)}</td>
+                <td className="mono" data-label="源地址">{ns(e.src_ip)}:{nn(e.src_port)}</td>
+                <td className="mono" data-label="目标地址">{ns(e.dst_ip)}:{nn(e.dst_port)}</td>
+                <td className="mono" data-label="模式 / 协议">{ns(e.access_mode) || 'service'} / {ns(e.protocol)}</td>
+                <td className="mono" data-label="流量 / 耗时">↑{e.bytes_out} ↓{e.bytes_in} / {e.duration_ms}ms</td>
+                <td className="mono" data-label="原因">{ns(e.reason)}</td>
               </tr>
             ))}
           </tbody>

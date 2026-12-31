@@ -54,16 +54,16 @@ export default function Dashboard({ notify }: PageProps) {
           <div className="empty">尚无被控端连接，请启动 tunnel-agent 或 Windows 桌面端。</div>
         ) : (
           <div className="table-wrap">
-            <table>
+            <table className="resp">
               <thead><tr><th>名称</th><th>系统</th><th>状态</th><th>最近上线</th><th>来源 IP</th></tr></thead>
               <tbody>
                 {clients.map((c) => (
                   <tr key={c.id}>
-                    <td>{c.name}</td>
-                    <td className="mono">{c.os} / {c.arch}</td>
-                    <td><span className={`badge ${c.status === 'online' ? 'ok' : 'off'}`}>{c.status}</span></td>
-                    <td className="mono">{c.last_seen?.Valid ? c.last_seen.Time.replace('T', ' ').slice(0, 19) : '—'}</td>
-                    <td className="mono">{c.last_ip || '—'}</td>
+                    <td data-label="名称">{c.name}</td>
+                    <td className="mono" data-label="系统">{c.os} / {c.arch}</td>
+                    <td data-label="状态"><span className={`badge ${c.status === 'online' ? 'ok' : 'off'}`}>{c.status}</span></td>
+                    <td className="mono" data-label="最近上线">{c.last_seen?.Valid ? c.last_seen.Time.replace('T', ' ').slice(0, 19) : '—'}</td>
+                    <td className="mono" data-label="来源 IP">{c.last_ip || '—'}</td>
                   </tr>
                 ))}
               </tbody>

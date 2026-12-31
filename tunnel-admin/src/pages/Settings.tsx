@@ -25,7 +25,7 @@ export default function Settings({ canEdit, notify }: PageProps) {
       {keys.length === 0 ? (
         <div className="empty">服务端未配置可编辑的额外参数</div>
       ) : (
-        <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))' }}>
+        <div className="grid settings-grid">
           {keys.map((k) => (
             <div className="field" key={k}>
               <label className="mono">{k}</label>

@@ -46,6 +46,7 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const [loginErr, setLoginErr] = useState('')
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null)
+  const [menuOpen, setMenuOpen] = useState(false)
 
   useEffect(() => {
     if (!toast) return
@@ -112,30 +113,37 @@ export default function App() {
 
   return (
     <div className="shell">
-      <aside className="sidebar">
+      <aside className={`sidebar ${menuOpen ? 'open' : ''}`}>
         <div className="brand">
           <div className="brand-logo">T</div>
           <div>
             <div className="brand-title">TunnelFly</div>
             <div className="brand-sub">Admin Console</div>
           </div>
+          <button className="side-close" aria-label="关闭菜单" onClick={() => setMenuOpen(false)}>✕</button>
         </div>
         <nav className="nav">
           {NAV.map((n) => (
-            <button key={n.id} className={tab === n.id ? 'active' : ''} onClick={() => setTab(n.id)}>
+            <button key={n.id} className={tab === n.id ? 'active' : ''} onClick={() => { setTab(n.id); setMenuOpen(false) }}>
               {n.label}
             </button>
           ))}
         </nav>
         <div className="side-foot">
           <div>角色：<span className="role-pill">{role}</span></div>
-          <button className="btn sm" onClick={() => { clearSession(); setToken(''); setRole('') }}>退出登录</button>
+          <button className="btn sm" onClick={() => { clearSession(); setToken(''); setRole(''); setMenuOpen(false) }}>退出登录</button>
         </div>
       </aside>
+      {menuOpen && <div className="sidebar-mask" onClick={() => setMenuOpen(false)} />}
       <div className="main">
         <header className="topbar">
-          <h2>{NAV.find((n) => n.id === tab)?.label}</h2>
-          <span className="muted">WSS + yamux 反向隧道 · 服务端 v0.1</span>
+          <div className="topbar-left">
+            <button className="menu-btn" aria-label="打开菜单" onClick={() => setMenuOpen(true)}>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+            </button>
+            <h2>{NAV.find((n) => n.id === tab)?.label}</h2>
+          </div>
+          <span className="muted topbar-sub">WSS + yamux 反向隧道 · 服务端 v0.1</span>
         </header>
         <main className="content">
           <ErrorBoundary key={tab}>

@@ -83,7 +83,7 @@ export default function Users({ canEdit, notify }: PageProps) {
           <div className="muted" style={{ fontSize: 12 }}>管理控制台与隧道登录账号；角色决定管理权限，停用后无法登录。</div>
         </div>
         <div className="row">
-          <input style={{ width: 210 }} placeholder="搜索用户名 / 角色" value={query}
+          <input className="search-input" placeholder="搜索用户名 / 角色" value={query}
             onChange={(e) => setQuery(e.target.value)} />
           {canEdit && <button className="btn primary" onClick={() => setShowAdd(true)}>新建用户</button>}
         </div>
@@ -92,17 +92,17 @@ export default function Users({ canEdit, notify }: PageProps) {
         角色说明：<code>admin</code> / <code>operator</code> 拥有管理操作权限，<code>user</code> 仅可只读查看；停用状态会阻止该用户登录管理页与建立隧道。
       </div>
       <div className="table-wrap">
-        <table className="users-table">
+        <table className="users-table resp">
           <thead><tr><th>ID</th><th>用户名</th><th>角色</th><th>状态</th><th>创建时间</th>{canEdit && <th>操作</th>}</tr></thead>
           <tbody>
             {filtered.map((u) => (
               <tr key={u.id}>
-                <td className="mono">{u.id}</td>
-                <td>{u.username}</td>
-                <td><span className="badge info">{u.role}</span></td>
-                <td><span className={`badge ${u.status === 'active' ? 'ok' : 'err'}`}>{u.status}</span></td>
-                <td className="mono">{u.created_at.replace('T', ' ').slice(0, 19)}</td>
-                {canEdit && <td>
+                <td className="mono" data-label="ID">{u.id}</td>
+                <td data-label="用户名">{u.username}</td>
+                <td data-label="角色"><span className="badge info">{u.role}</span></td>
+                <td data-label="状态"><span className={`badge ${u.status === 'active' ? 'ok' : 'err'}`}>{u.status}</span></td>
+                <td className="mono" data-label="创建时间">{u.created_at.replace('T', ' ').slice(0, 19)}</td>
+                {canEdit && <td data-label="操作">
                   <div className="row">
                     <button className="btn sm" onClick={() => openEdit(u)}>编辑</button>
                     <button className="btn sm" onClick={() => openReset(u)}>重置密码</button>
