@@ -28,17 +28,20 @@ services:
       dockerfile: Dockerfile
     container_name: tunnel-admin
     restart: unless-stopped
+    # 不依赖 tunnel-server 健康状态：管理端容器先独立启动（nginx 通过 Docker 内嵌 DNS
+    # 在请求时解析 tunnel-server），避免服务端启动失败/迁移中时管理端一直卡在等待状态。
     depends_on:
       tunnel-server:
-        condition: service_healthy
+        condition: service_started
     ports:
       # Web Admin SPA；同源反向代理 /api 与 /tunnel 到 tunnel-server
       - "8080:80"
     healthcheck:
-      test: ["CMD", "wget", "-q", -O /dev/null, "http://127.0.0.1:80/"]
-      interval: 30s
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/"]
+      interval: 10s
       timeout: 3s
       retries: 3
+      start_period: 5s
 
 volumes:
   tunnel-data:
