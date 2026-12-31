@@ -7,7 +7,7 @@ services:
     restart: unless-stopped
     ports:
       # 容器内部监听 8443（非特权端口），宿主机 443 对外提供 WSS 隧道 + REST API
-      - "443:8443"
+      - "1443:8443"
       # 公网服务端口池（与 config.yml 中 port_start/port_end 一致，按需修改）
       - "10000-10100:10000-10100"
     command: ["-config", "/data/config.yml"]
