@@ -177,11 +177,60 @@ type controller struct {
 	transfer    *fileTransferTask
 }
 
+// logTee mirrors slog output to stderr, the IPC ring buffer and a bounded log
+// file. Writes to the ring buffer always happen first and stderr errors are
+// ignored: when running as a Windows service the process has no console and
+// os.Stderr is an invalid handle, so a plain io.MultiWriter would abort on
+// stderr and never record any log line for the GUI's "实时日志" tab.
+type logTee struct {
+	sink    io.Writer
+	console io.Writer
+	file    string
+	mu      sync.Mutex
+}
+
+func (w *logTee) Write(p []byte) (int, error) {
+	if w.sink != nil {
+		_, _ = w.sink.Write(p)
+	}
+	if w.console != nil {
+		_, _ = w.console.Write(p)
+	}
+	if w.file != "" {
+		w.writeFile(p)
+	}
+	return len(p), nil
+}
+
+// writeFile mirrors log lines to C:\ProgramData\TunnelFly\visitor-service.log
+// (best effort, capped at 1 MiB) so failures can still be diagnosed when the
+// GUI is not connected to the IPC pipe.
+func (w *logTee) writeFile(p []byte) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	f, err := os.OpenFile(w.file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	const maxLogSize = 1 << 20
+	if st, err := f.Stat(); err == nil && st.Size()+int64(len(p)) > maxLogSize {
+		_ = f.Truncate(0)
+		_, _ = f.Seek(0, io.SeekStart)
+	}
+	_, _ = f.Write(p)
+}
+
 func newController(path string) *controller {
 	sink := ipc.NewLogSink(400)
 	// Windows services have no console; mirror all slog output into the IPC
 	// ring buffer so connect/disconnect logs are visible in the GUI.
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, sink), nil)))
+	tee := &logTee{
+		sink:    sink,
+		console: os.Stderr,
+		file:    filepath.Join(filepath.Dir(ipc.ConfigPath), "visitor-service.log"),
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(tee, nil)))
 	slog.Info("特权服务已启动", "pipe", ipc.PipeName, "version", serviceVersion, "auth_version", ipc.AuthProtocolVersion)
 	return &controller{path: path, logs: sink, stopCh: make(chan struct{})}
 }
@@ -218,18 +267,39 @@ func (c *controller) startConfig(cfg *visitor.Config, raw *ipc.Config) ipc.Respo
 	}
 	e, err := visitor.New(cfg)
 	if err != nil {
-		slog.Warn("访问端初始化失败", "err", err)
+		slog.Warn("访问端初始化失败", "err", err, "host_id", cfg.Auth.HostID, "server", cfg.Server.Address)
 		return ipc.Response{OK: false, Message: fmt.Sprintf("init visitor failed: %v", err)}
 	}
+	targetID := ""
+	if raw != nil {
+		targetID = raw.TargetID
+	}
+	slog.Info("正在连接被控端，启动访问端代理",
+		"target_host_id", cfg.Auth.HostID,
+		"target_id", targetID,
+		"server", cfg.Server.Address,
+		"mode", cfg.Mode,
+		"tun", cfg.TunName,
+		"virtual_ip", cfg.VirtualIP,
+		"mtu", cfg.MTU,
+		"local_listeners", len(cfg.LocalListeners),
+	)
 	if err := e.Start(); err != nil {
 		_ = e.Stop()
-		slog.Warn("访问端启动失败", "err", err)
+		slog.Warn("访问端启动失败", "err", err, "target_host_id", cfg.Auth.HostID, "server", cfg.Server.Address)
 		return ipc.Response{OK: false, Message: fmt.Sprintf("start visitor failed: %v", err)}
 	}
 	c.engine = e
 	c.cfg = cfg
 	c.raw = raw
-	slog.Info("访问端代理已启动", "mode", cfg.Mode, "server", cfg.Server.Address)
+	slog.Info("访问端代理已启动，正在后台连接被控端",
+		"target_host_id", cfg.Auth.HostID,
+		"mode", cfg.Mode,
+		"server", cfg.Server.Address,
+		"tun", cfg.TunName,
+		"virtual_ip", cfg.VirtualIP,
+		"local_listeners", len(cfg.LocalListeners),
+	)
 	return ipc.Response{OK: true, Message: "host proxy started", Status: c.statusLocked()}
 }
 
@@ -292,6 +362,7 @@ func (c *controller) handle(req ipc.Request, openFile ipc.FileOpener) ipc.Respon
 			return c.response(req, ipc.Response{OK: false, Message: err.Error()})
 		}
 		if err := writeRestrictedConfig(c.path, cfg); err != nil {
+			slog.Warn("保存访问端配置失败", "path", c.path, "err", err)
 			return c.response(req, ipc.Response{OK: false, Message: fmt.Sprintf("save config failed: %v", err)})
 		}
 		return c.response(req, c.startConfig(cfg, req.Config))

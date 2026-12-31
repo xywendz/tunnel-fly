@@ -33,3 +33,22 @@ func TestServiceVersionCompatible(t *testing.T) {
 		t.Fatal("nil status accepted")
 	}
 }
+
+func TestNextLogCursor(t *testing.T) {
+	cases := []struct {
+		name        string
+		old, seq    uint64
+		gotResponse bool
+		want        uint64
+	}{
+		{"no response keeps cursor", 42, 0, false, 42},
+		{"normal advance", 10, 15, true, 15},
+		{"service restart resets cursor", 42, 3, true, 0},
+		{"empty service restart", 42, 0, true, 0},
+	}
+	for _, tc := range cases {
+		if got := nextLogCursor(tc.old, tc.seq, tc.gotResponse); got != tc.want {
+			t.Errorf("%s: got %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}

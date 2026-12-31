@@ -43,9 +43,15 @@ func (l *LogSink) Write(p []byte) (int, error) {
 // Since returns every line with sequence greater than cursor and the latest
 // sequence number. When cursor falls behind the retained window, all retained
 // lines are returned so the GUI never misses recent connect/disconnect events.
+// A cursor greater than seq means the privileged service restarted and its
+// sequence was reset, so the full buffer is returned once instead of dropping
+// every new line until seq catches up with the stale cursor.
 func (l *LogSink) Since(cursor uint64) ([]string, uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if cursor > l.seq {
+		cursor = 0
+	}
 	first := l.seq - uint64(len(l.lines))
 	start := cursor
 	if start < first {

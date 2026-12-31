@@ -36,6 +36,12 @@ type SystemService struct {
 
 func (s *SystemService) setApp(app *application.App) { s.app = app }
 
+func (s *SystemService) emitLog(line string) {
+	if s.app != nil {
+		s.app.Event.Emit("log", "[System] "+line)
+	}
+}
+
 // Load restores persisted settings (including the locally saved user
 // credentials) into memory. The GUI uses them to log in automatically so the
 // agent and visitor pages never need a second address or login form.
@@ -118,6 +124,7 @@ func (s *SystemService) Login(username, password string) (LoginResult, error) {
 		s.role = ""
 		s.loginError = "请先填写服务端地址、用户名和密码"
 		_ = s.persistLocked()
+		s.emitLog("登录失败: " + s.loginError)
 		s.emitStatusLocked()
 		s.mu.Unlock()
 		return LoginResult{OK: false, Message: s.loginError}, nil
@@ -128,6 +135,7 @@ func (s *SystemService) Login(username, password string) (LoginResult, error) {
 		s.role = ""
 		s.loginError = "TLS 配置失败: " + err.Error()
 		_ = s.persistLocked()
+		s.emitLog("登录失败: " + s.loginError)
 		s.emitStatusLocked()
 		s.mu.Unlock()
 		return LoginResult{OK: false, Message: s.loginError}, nil
@@ -140,6 +148,7 @@ func (s *SystemService) Login(username, password string) (LoginResult, error) {
 		s.role = ""
 		s.loginError = "连接服务端失败: " + err.Error()
 		_ = s.persistLocked()
+		s.emitLog("登录失败: " + s.loginError)
 		s.emitStatusLocked()
 		s.mu.Unlock()
 		return LoginResult{OK: false, Message: s.loginError}, nil
@@ -158,6 +167,7 @@ func (s *SystemService) Login(username, password string) (LoginResult, error) {
 		s.role = ""
 		s.loginError = "服务端响应异常: " + err.Error()
 		_ = s.persistLocked()
+		s.emitLog("登录失败: " + s.loginError)
 		s.emitStatusLocked()
 		s.mu.Unlock()
 		return LoginResult{OK: false, Message: s.loginError}, nil
@@ -167,6 +177,7 @@ func (s *SystemService) Login(username, password string) (LoginResult, error) {
 		s.role = ""
 		s.loginError = "登录失败: " + out.Message
 		_ = s.persistLocked()
+		s.emitLog("登录失败: " + s.loginError)
 		s.emitStatusLocked()
 		s.mu.Unlock()
 		return LoginResult{OK: false, Message: s.loginError}, nil
@@ -179,6 +190,7 @@ func (s *SystemService) Login(username, password string) (LoginResult, error) {
 		return LoginResult{OK: false, Message: "保存登录状态失败: " + err.Error()}, nil
 	}
 	s.epoch++
+	s.emitLog(fmt.Sprintf("登录成功（角色 %s，用户 %s）", out.Data.Role, username))
 	s.emitStatusLocked()
 	s.mu.Unlock()
 	return LoginResult{OK: true, Role: out.Data.Role, Message: "登录成功"}, nil

@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,17 +42,17 @@ type Engine struct {
 	sess   *yamux.Session
 	ctrl   net.Conn
 
-	clientID  atomic.Uint32
-	connected atomic.Bool // true once VISITOR_HELLO_ACK was received; consumed by run() on disconnect
-	active    atomic.Int64
-	routesMu sync.RWMutex
-	routes   []protocol.Route
-	addrsMu  sync.Mutex
+	clientID   atomic.Uint32
+	connected  atomic.Bool // true once VISITOR_HELLO_ACK was received; consumed by run() on disconnect
+	active     atomic.Int64
+	routesMu   sync.RWMutex
+	routes     []protocol.Route
+	addrsMu    sync.Mutex
 	localAddrs []string
 
-	routeMgr RouteManager
-	tunDev   tun.Device
-	tun      *tunStack
+	routeMgr  RouteManager
+	tunDev    tun.Device
+	tun       *tunStack
 	listeners []net.Listener
 
 	rateMu    sync.Mutex
@@ -68,7 +70,7 @@ type RouteManager interface {
 type NoopRouteManager struct{}
 
 func (NoopRouteManager) Apply([]protocol.Route) error { return nil }
-func (NoopRouteManager) Clear() error                  { return nil }
+func (NoopRouteManager) Clear() error                 { return nil }
 
 // New validates the configuration and constructs a visitor Engine.
 func New(cfg *Config) (*Engine, error) {
@@ -349,9 +351,13 @@ func (e *Engine) login() (string, error) {
 	client := &http.Client{Transport: transport.HTTPClient(e.tlsCfg).Transport, Timeout: 15 * time.Second}
 	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("visitor login: %w", err)
+		return "", fmt.Errorf("visitor login request %s: %w", url, err)
 	}
 	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return "", fmt.Errorf("read visitor login response (HTTP %d): %w", resp.StatusCode, err)
+	}
 	var out struct {
 		Code    uint32 `json:"code"`
 		Message string `json:"message"`
@@ -360,28 +366,42 @@ func (e *Engine) login() (string, error) {
 			AccessToken string `json:"access_token"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", fmt.Errorf("decode visitor login: %w", err)
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", fmt.Errorf("decode visitor login response (HTTP %d) failed: %w; body=%q", resp.StatusCode, err, bodySnippet(raw))
 	}
 	if out.Code != 0 || out.Data.AccessToken == "" {
-		return "", fmt.Errorf("visitor login failed (%d): %s", out.Code, out.Message)
+		return "", fmt.Errorf("visitor login failed (HTTP %d, code=%d): %s", resp.StatusCode, out.Code, out.Message)
 	}
 	return out.Data.AccessToken, nil
 }
 
+// bodySnippet trims and shortens a response body so error logs stay readable
+// without flooding the GUI's real-time log tab.
+func bodySnippet(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) > 200 {
+		s = s[:200] + "..."
+	}
+	return s
+}
+
 func (e *Engine) connectOnce() (retErr error) {
-	e.logger.Info("访问端正在连接服务端", "server", e.cfg.Server.Address)
+	hostID := e.cfg.Auth.HostID
+	server := e.cfg.Server.Address
+	e.logger.Info("访问端正在连接服务端", "server", server, "host_id", hostID, "mode", e.cfg.Mode)
 	jwt, err := e.login()
 	if err != nil {
-		e.logger.Warn("访问端登录服务端失败", "err", err)
+		e.logger.Warn("访问端登录服务端失败", "server", server, "host_id", hostID, "err", err)
 		return err
 	}
-	url := transport.WSSBase(e.cfg.Server.Address) + "/tunnel/visitor"
+	e.logger.Info("访问端登录服务端成功，正在建立隧道连接", "server", server, "host_id", hostID)
+	url := transport.WSSBase(server) + "/tunnel/visitor"
 	sess, _, err := transport.DialWSS(url, "Bearer "+jwt, e.tlsCfg, true)
 	if err != nil {
-		e.logger.Warn("访问端建立隧道连接失败", "err", err)
-		return err
+		e.logger.Warn("访问端建立隧道连接失败", "url", url, "host_id", hostID, "err", err)
+		return fmt.Errorf("建立隧道连接失败(%s): %w", url, err)
 	}
+	e.logger.Info("访问端隧道连接已建立，开始握手", "url", url, "host_id", hostID)
 	e.mu.Lock()
 	e.sess = sess
 	e.mu.Unlock()
@@ -403,7 +423,7 @@ func (e *Engine) connectOnce() (retErr error) {
 			if reason == nil {
 				reason = errors.New("control session closed")
 			}
-			e.logger.Warn("访问端已断开连接", "client_id", cid, "server", e.cfg.Server.Address, "err", reason)
+			e.logger.Warn("访问端已断开连接", "client_id", cid, "host_id", hostID, "server", server, "err", reason)
 		}
 	}()
 	if e.stopped() {
@@ -412,7 +432,8 @@ func (e *Engine) connectOnce() (retErr error) {
 
 	ctrl, err := sess.OpenStream()
 	if err != nil {
-		return err
+		e.logger.Warn("访问端打开控制流失败", "host_id", hostID, "err", err)
+		return fmt.Errorf("打开控制流失败: %w", err)
 	}
 	e.mu.Lock()
 	e.ctrl = ctrl
@@ -423,16 +444,21 @@ func (e *Engine) connectOnce() (retErr error) {
 		TunMTU:        e.cfg.MTU,
 		ClientVersion: visitorVersion,
 	}); err != nil {
-		return err
+		e.logger.Warn("访问端发送握手请求失败", "host_id", hostID, "err", err)
+		return fmt.Errorf("发送 VISITOR_HELLO 失败: %w", err)
 	}
+	e.logger.Info("访问端已发送握手请求，等待服务端确认被控端", "host_id", hostID, "client_version", visitorVersion, "mtu", e.cfg.MTU)
 	hello, err := protocol.ReadMessage(ctrl)
 	if err != nil {
+		e.logger.Warn("访问端等待握手确认失败", "host_id", hostID, "err", err)
 		return fmt.Errorf("read VISITOR_HELLO_ACK: %w", err)
 	}
 	if hello.Type == "ERROR" {
+		e.logger.Warn("访问端握手被服务端拒绝", "host_id", hostID, "code", hello.Code, "message", hello.Message)
 		return fmt.Errorf("server rejected visitor: %s", hello.Message)
 	}
 	if hello.Type != "VISITOR_HELLO_ACK" {
+		e.logger.Warn("访问端收到意外的握手消息", "host_id", hostID, "type", hello.Type)
 		return fmt.Errorf("unexpected handshake message: %s", hello.Type)
 	}
 	e.clientID.Store(hello.ClientID)
@@ -441,12 +467,11 @@ func (e *Engine) connectOnce() (retErr error) {
 	if err := e.routeMgr.Apply(hello.Routes); err != nil {
 		e.logger.Warn("install split routes failed", "err", err)
 	}
-	e.logger.Info("访问端已连接被控端", "client_id", hello.ClientID, "server", e.cfg.Server.Address, "routes", len(hello.Routes))
-
 	hb := e.cfg.HeartbeatInterval
 	if hello.HeartbeatIntervalMs > 0 {
 		hb = time.Duration(hello.HeartbeatIntervalMs) * time.Millisecond
 	}
+	e.logger.Info("访问端已连接被控端", "client_id", hello.ClientID, "host_id", hostID, "server", server, "routes", len(hello.Routes), "heartbeat", hb)
 	controlDone := make(chan struct{})
 	go func() {
 		defer close(controlDone)

@@ -167,6 +167,7 @@ auth:
 - 旧版访问端仅填 Token 的配对方式不再可用，需升级并在目标中补充主机ID与 Token。
 - **特权服务版本兼容**：Windows 访问端代理运行在独立的 LocalSystem 服务 `TunnelFlyVisitor` 中。升级 GUI 后若仍运行旧版 `tunnel-visitor-svc.exe`，旧服务会忽略 `host_id`，访问端登录服务端会持续返回 `2001`，表现为「一直无法连接到被控端」。IPC `status` 现携带 `auth_version`（当前为 2）与构建版本：GUI 发现 `auth_version` 低于预期时，直接把服务状态标记为不可用并提示「特权服务版本过旧，请点击一键安装服务 / 启动特权服务更新」，同时在点击「连接」时提前拦截，避免无休止重试。重新执行「一键安装服务」会用 GUI 同目录的新服务二进制重新注册并启动服务。
 - **服务端诊断日志**：`POST /api/v1/visitor/login` 拒绝时记录 `visitor login rejected reason=invalid_credentials|invalid_host_id|empty_token|host_not_registered|token_mismatch|agent_offline`（含 `host_id`、`username`、`remote_ip`），可直接定位访问端连不上的原因。
+- **桌面端「实时日志」诊断**：汇总三类来源——(1) GUI 侧 `[System]` 登录成功/失败、`[Visitor]` 连接下发/前置校验/IPC 错误（去重，避免 3 秒轮询刷屏）；(2) 被控端 Agent 的 `[Agent[...]]` 上线与运行事件；(3) 特权服务 `TunnelFlyVisitor` 通过 IPC `LogSink` 环形缓冲回传的启动、配置下发、登录、握手、断开与重连日志。特权服务在 Windows Service 上下文没有控制台，`os.Stderr` 是无效句柄；日志写入器 `logTee` 先写 IPC 缓冲再忽略 stderr 错误，并同步镜像到 `C:\ProgramData\TunnelFly\visitor-service.log`（上限 1 MiB），避免 `io.MultiWriter` 因 stderr 失败而丢失全部日志。特权服务重装后 `LogSink` 序号归零，GUI 的 `logSeq` 与 `LogSink.Since()` 均会检测游标倒退并重置，立即回放新服务日志，不再出现「重启后一直无日志」。
 
 ## 九、测试计划
 
@@ -182,5 +183,6 @@ auth:
   - 访问端配置校验必须包含 `host_id`。
   - IPC `ipc.Config → visitor.Config → visitor.yaml → LoadConfig` 往返保留 `host_id/username/password/token`。
   - 特权服务认证协议版本兼容：当前版本通过、无 `auth_version` 的旧服务判定为过期并提示重装。
+  - 日志链路：`LogSink.Since()` 在游标倒退（服务重启）时完整回放；`nextLogCursor` 在 IPC 失败时保留游标、服务重启时清零；`logTee` 在 stderr 写入失败时仍写入 IPC 缓冲与 `visitor-service.log`。
   - 桌面端配置读写保留主机ID、Token 仍 DPAPI 加密。
 - 端到端测试：被控端配置服务端地址 + Token 后自动生成主机ID上线；两台被控端同 Token 不同主机ID同时在线且访问端按主机ID正确配对；文件传输/断线重连/半开链路用例改用主机ID + Token 后全部通过。
