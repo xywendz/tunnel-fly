@@ -3,9 +3,10 @@ package main
 import (
 	"embed"
 	"errors"
+	"io/fs"
 	"log"
+	"net/http"
 	"runtime"
-	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -22,11 +23,50 @@ func init() {
 	application.RegisterEvent[SystemStatus]("system-status")
 }
 
+// assetFS strips the embedded frontend/dist prefix so the SPA's index.html is
+// served at the root of the asset server.
+func assetFS() fs.FS {
+	sub, err := fs.Sub(assets, "frontend/dist")
+	if err != nil {
+		log.Fatalf("嵌入前端资源异常: %v", err)
+	}
+	return sub
+}
+
+// noCacheAssets disables WebView caching for the embedded index.html and its
+// hashed bundles. After an upgrade WebView2 could otherwise reuse a cached old
+// index.html that references bundles removed by the new build, leaving the
+// window blank even though the process started.
+func noCacheAssets(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
 func main() {
-	// Helper mode for the built-in updater: it re-launches this same executable
-	// with sentinel env vars to swap the binary and restart. Must run before
-	// application.New so the helper never creates a GUI window.
+	// Helper mode for the built-in updater: re-launches this executable with
+	// sentinel env vars to swap the binary and restart. It must run before the
+	// single-instance check (and before application.New) or the helper would be
+	// mistaken for a duplicate launch or create a window.
 	updater.HandleHelperMode()
+
+	// Single-instance check before Wails touches the WebView2 profile, config
+	// file or tray. A second launch must never create another WebView2
+	// environment on the same user data folder: WebView2 fails controller
+	// creation with "800700aa The requested resource is in use" and the new
+	// process ends up with no window. The file lock is released by the kernel
+	// when the process exits, so it can never go stale.
+	lock, acquired, err := acquireInstanceLock()
+	if err != nil {
+		log.Printf("单实例校验失败: %v", err)
+	} else if !acquired {
+		showNativeMessage("TunnelFly 已在运行",
+			"TunnelFly 已在后台运行。\n\n请在任务栏或系统托盘中切换到已打开的窗口；\n如需重启，请先从托盘菜单选择「退出 TunnelFly」。")
+		return
+	} else {
+		defer lock.Release()
+	}
 
 	sysSvc := &SystemService{}
 	agentSvc := &AgentService{}
@@ -34,19 +74,9 @@ func main() {
 	fileSvc := &FileTransferService{}
 	updateSvc := &UpdateService{}
 
-	var win *application.WebviewWindow
 	app := application.New(application.Options{
 		Name:        "TunnelFly",
 		Description: "Windows desktop client for TunnelFly (Agent & Visitor)",
-		// Launching the exe again while a previous process is hidden in the
-		// tray must bring that window back instead of starting a second
-		// process (two WebViews on the same profile often fail to show).
-		SingleInstance: &application.SingleInstanceOptions{
-			UniqueID: "com.tunnelfly.desktop",
-			OnSecondInstanceLaunch: func(_ application.SecondInstanceData) {
-				showMainWindow(win)
-			},
-		},
 		Services: []application.Service{
 			application.NewService(sysSvc),
 			application.NewService(agentSvc),
@@ -55,7 +85,8 @@ func main() {
 			application.NewService(updateSvc),
 		},
 		Assets: application.AssetOptions{
-			Handler: application.AssetFileServerFS(assets),
+			Handler:    application.BundledAssetFileServer(assetFS()),
+			Middleware: noCacheAssets,
 		},
 		Windows: application.WindowsOptions{
 			DisableQuitOnLastWindowClosed: true,
@@ -87,44 +118,38 @@ func main() {
 		checkUpdates(app, updateSvc)
 	})
 
-	win = app.Window.NewWithOptions(application.WebviewWindowOptions{
+	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:             "main",
 		Title:            "TunnelFly 桌面客户端",
 		Width:            1040,
 		Height:           720,
 		MinWidth:         860,
 		MinHeight:        600,
-		URL:              "/",
 		BackgroundColour: application.NewRGB(244, 246, 250),
 	})
 
-	// Minimize to tray instead of exiting; the Agent keeps running in background.
-	win.OnWindowEvent(events.Common.WindowClosing, func(e *application.WindowEvent) {
+	// Minimize to tray instead of exiting; the Agent keeps running in the
+	// background. RegisterHook runs synchronously before the default closing
+	// listener, so Cancel() really prevents the native window from being
+	// destroyed. Using OnWindowEvent here was asynchronous: the default close
+	// listener won the race and destroyed the window, after which the tray icon
+	// and relaunches could never show a window again.
+	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		win.Hide()
 		e.Cancel()
 	})
 
-	// Safety net: Wails normally shows the window after the first navigation
-	// completes, which can silently never happen when WebView2 stalls on
-	// startup (efficiency mode, locked user data dir). Force the window
-	// visible shortly after the message loop starts so a running process
-	// always has a reachable main window.
-	go func() {
-		time.Sleep(600 * time.Millisecond)
-		showMainWindow(win)
-	}()
-
 	tray := app.SystemTray.New()
 	tray.SetTooltip("TunnelFly")
 	tray.SetLabel("TunnelFly")
-	// Do NOT AttachWindow here: it turns a single click into a visibility
-	// toggle (clicking the tray icon while the window is open hides it) and
-	// repositions the main window like a tray popup. Clicking the tray icon
-	// should always bring the main window back.
+	// Clicking the tray icon always brings the main window back (never toggles
+	// it away), matching the menu's explicit show/hide entries.
 	showWindow := func() { showMainWindow(win) }
 	tray.OnClick(showWindow)
 	tray.OnDoubleClick(showWindow)
-	menu := application.NewMenu()
-	menu.Add("显示主窗口").OnClick(func(_ *application.Context) { showMainWindow(win) })
+	menu := app.Menu.New()
+	menu.Add("显示窗口").OnClick(func(_ *application.Context) { showMainWindow(win) })
+	menu.Add("隐藏窗口").OnClick(func(_ *application.Context) { win.Hide() })
 	menu.AddSeparator()
 	menu.Add("检查更新").OnClick(func(_ *application.Context) { checkUpdates(app, updateSvc) })
 	menu.Add("退出 TunnelFly").OnClick(func(_ *application.Context) {
@@ -144,8 +169,7 @@ func showMainWindow(win *application.WebviewWindow) {
 	if win == nil {
 		return
 	}
-	win.Show()
-	win.Focus()
+	win.Show().Focus()
 }
 
 // checkUpdates triggers a manual update check. When updates are unavailable it
