@@ -8,12 +8,12 @@ import (
 	"strings"
 	"testing"
 
-	"tunnel-client/pkg/protocol"
+	"tunnel-client/internal/protocol"
 )
 
 func TestConfigRoundTripSingleEndAndVisitorTargets(t *testing.T) {
 	t.Setenv("APPDATA", t.TempDir())
-	sys := SystemConfig{ServerAddress: "wss://example.com:8443", Remember: true, Username: "alice"}
+	sys := SystemConfig{ServerAddress: "wss://example.com:8443", Remember: true, Username: "alice", Password: "user-pass"}
 	end := ControlledEnd{
 		Name: "office", Token: "secret-token-1",
 		Routes: []protocol.Route{{Name: "lan", CIDR: "192.168.1.0/24", PortPolicy: "all", Enabled: true}},
@@ -40,7 +40,7 @@ func TestConfigRoundTripSingleEndAndVisitorTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotSys.ServerAddress != sys.ServerAddress || gotPass != "user-pass" {
+	if gotSys.ServerAddress != sys.ServerAddress || gotPass != "user-pass" || gotSys.Password != "user-pass" || !gotSys.Remember {
 		t.Fatalf("system/credentials mismatch: %+v pass=%q", gotSys, gotPass)
 	}
 	if gotEnd.Name != "office" || gotEnd.Token != "secret-token-1" || len(gotEnd.Routes) != 1 {
@@ -53,6 +53,26 @@ func TestConfigRoundTripSingleEndAndVisitorTargets(t *testing.T) {
 		gotTargets.Targets[0].Name != "办公室" || gotTargets.Targets[0].Token != "visitor-token-1" ||
 		gotTargets.Targets[1].Token != "visitor-token-2" {
 		t.Fatalf("visitor targets mismatch: %+v", gotTargets)
+	}
+}
+
+func TestPasswordAlwaysKeptLocallyEvenWhenRememberFalse(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	sys := SystemConfig{ServerAddress: "wss://example.com:8443", Username: "alice", Remember: false, Password: "secret-pass"}
+	if err := SaveConfig(sys, "secret-pass", ControlledEnd{}, defaultVisitorConfig(), VisitorTargets{}); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := configPath()
+	b, _ := os.ReadFile(p)
+	if strings.Contains(string(b), "secret-pass") {
+		t.Fatal("plaintext password leaked into config")
+	}
+	gotSys, gotPass, _, _, _, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPass != "secret-pass" || gotSys.Password != "secret-pass" || !gotSys.Remember {
+		t.Fatalf("expected locally kept credentials: %+v pass=%q", gotSys, gotPass)
 	}
 }
 

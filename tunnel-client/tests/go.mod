@@ -1,4 +1,4 @@
-module tunnel-fly-tests
+module tunnel-client/tests
 
 go 1.26.0
 
@@ -30,6 +30,6 @@ require (
 	modernc.org/sqlite v1.64.0 // indirect
 )
 
-replace tunnel-client => ../tunnel-client
+replace tunnel-client => ../
 
-replace tunnel-server => ../tunnel-server
+replace tunnel-server => ../../tunnel-server

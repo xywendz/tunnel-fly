@@ -8,10 +8,10 @@ import { Create as $Create } from "@wailsio/runtime";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
-import * as ipc$0 from "../tunnel-client/pkg/ipc/models.js";
+import * as ipc$0 from "../internal/ipc/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
-import * as protocol$0 from "../tunnel-client/pkg/protocol/models.js";
+import * as protocol$0 from "../internal/protocol/models.js";
 
 /**
  * ControlledEnd is the single controlled-end agent running on this client.
@@ -93,6 +93,13 @@ export class ControlledEndStatus {
              * @type {string}
              */
             this["detail"] = "";
+        }
+        if (!("error" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["error"] = "";
         }
 
         Object.assign(this, $$source);
@@ -238,6 +245,13 @@ export class SystemConfig {
              */
             this["username"] = "";
         }
+        if (!("password" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["password"] = "";
+        }
         if (!("remember" in $$source)) {
             /**
              * @member
@@ -289,6 +303,13 @@ export class SystemStatus {
              * @type {string}
              */
             this["role"] = "";
+        }
+        if (!("error" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["error"] = "";
         }
 
         Object.assign(this, $$source);

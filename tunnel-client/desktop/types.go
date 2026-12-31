@@ -1,15 +1,19 @@
 package main
 
 import (
-	"tunnel-client/pkg/ipc"
-	"tunnel-client/pkg/protocol"
+	"tunnel-client/internal/ipc"
+	"tunnel-client/internal/protocol"
 )
 
 // SystemConfig holds machine-wide connection and user settings. The single
 // controlled-end agent and the visitor share the same server and logged-in user.
+// Password is the locally decrypted credential returned to the GUI so the login
+// page can keep the username/password on this machine; SaveConfig never writes
+// it in plaintext (only the DPAPI-encrypted password_enc is persisted).
 type SystemConfig struct {
 	ServerAddress string `json:"server_address"`
 	Username      string `json:"username"`
+	Password      string `json:"password,omitempty"`
 	Remember      bool   `json:"remember"`
 }
 
@@ -18,6 +22,7 @@ type SystemStatus struct {
 	LoggedIn bool   `json:"logged_in"`
 	Username string `json:"username"`
 	Role     string `json:"role"`
+	Error    string `json:"error,omitempty"`
 }
 
 // LoginResult is returned by SystemService.Login.
@@ -41,6 +46,7 @@ type ControlledEndStatus struct {
 	Running  bool   `json:"running"`
 	ClientID uint32 `json:"client_id"`
 	Detail   string `json:"detail"`
+	Error    string `json:"error,omitempty"`
 }
 
 // VisitorTarget is a named controlled end on the visitor side, with its own
@@ -91,6 +97,7 @@ type ServiceResult struct {
 func defaultSystemConfig() SystemConfig {
 	return SystemConfig{
 		ServerAddress: "wss://127.0.0.1:8443",
+		Remember:      true,
 	}
 }
 

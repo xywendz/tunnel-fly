@@ -10,7 +10,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/events"
 	"github.com/wailsapp/wails/v3/pkg/updater"
 
-	"tunnel-fly-desktop/internal/selfupdate"
+	"tunnel-client/desktop/internal/selfupdate"
 )
 
 //go:embed all:frontend/dist
@@ -52,6 +52,7 @@ func main() {
 	agentSvc.setApp(app)
 	agentSvc.setSystem(sysSvc)
 	visitorSvc.setSystem(sysSvc)
+	sysSvc.onLogin = agentSvc.startAfterLogin
 	sysSvc.onLogout = agentSvc.Stop
 	sysSvc.Load()
 

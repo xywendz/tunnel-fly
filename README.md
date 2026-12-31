@@ -8,9 +8,9 @@ TunnelFly 是一套基于 **WSS + yamux 反向隧道** 的内网穿透系统：�
 
 - **中心路由隧道**：服务端统一承载 REST API、Agent WSS（`/tunnel/agent`）与 Visitor WSS（`/tunnel/visitor`），按 token 将访问端路由到目标被控端。
 - **单服务公网端口映射**：Agent 声明暴露服务，服务端从端口池动态分配公网端口并监听、转发、回收；支持协议、来源 CIDR、并发与新建流速率限制。
-- **主机透明代理**：Agent 声明可达内网网段，服务端计算「Agent 声明网段 ∩ token 网段 ACL」下发访问端；访问端创建 TUN 与分流路由，任意 TCP 应用直接输入内网 `IP:port` 即可穿透，不改默认网关，断线 fail-closed、退出清理路由。
+- **主机透明代理**：Agent 声明可达内网网段并上报服务端，服务端将有效网段下发给持有同一配对 token 的访问端；访问端创建 TUN 与分流路由，任意 TCP 应用直接输入内网 `IP:port` 即可穿透，不改默认网关，断线 fail-closed、退出清理路由。
 - **认证、授权与审计**：Argon2id 口令哈希、12 小时 JWT、token 仅存加盐哈希、服务端与 Agent 双端目标白名单校验；连接/流/拒绝/流量全量审计落 SQLite。
-- **Web 管理控制台**：总览、客户端、Token 与 ACL、用户管理、审计日志、系统设置六页，前后端分离部署。
+- **Web 管理控制台**：总览、客户端、用户管理、审计日志、系统设置五页，前后端分离部署；配对 token 由 Agent 端自行设置并上报，无需管理端签发。
 - **Windows 桌面客户端**：Wails3 GUI + 托盘 + DPAPI 凭据加密 + GitHub Releases 检查更新/自动更新；WinTUN 与路由由 LocalSystem 特权服务隔离执行。
 
 ## 二、业务设计
@@ -19,7 +19,7 @@ TunnelFly 是一套基于 **WSS + yamux 反向隧道** 的内网穿透系统：�
 
 | 角色 | 载体 | 职责 |
 |---|---|---|
-| **Admin（管理端）** | `tunnel-admin` 浏览器控制台 | 管理用户/角色、系统设置、客户端、Token 与 ACL、审计；签发授权 |
+| **Admin（管理端）** | `tunnel-admin` 浏览器控制台 | 管理用户/角色、系统设置、客户端、审计；不签发配对 token |
 | **Agent（被控端）** | `tunnel-client` CLI / Windows GUI | 主动外连服务端，注册暴露服务与内网网段，接收并转发业务流；零特权 |
 | **Visitor（访问端）** | `tunnel-client` CLI / Windows GUI + 特权服务 | 用账号 + token 与 Agent 配对，建立 TUN 与分流路由，发起访问请求 |
 
@@ -29,11 +29,11 @@ TunnelFly 是一套基于 **WSS + yamux 反向隧道** 的内网穿透系统：�
 
 | 角色 | 权限 | 使用方式 |
 |---|---|---|
-| `admin` | 全部读写管理权限（用户、设置、客户端踢下线/删除、Token 与 ACL 等） | 首次启动由 `tunnel-server/config.yml` 的 `admin_user` / `admin_password` 创建，负责初始化与系统管理 |
+| `admin` | 全部读写管理权限（用户、设置、客户端踢下线/删除等） | 首次启动由 `tunnel-server/config.yml` 的 `admin_user` / `admin_password` 创建，负责初始化与系统管理 |
 | `operator` | 当前实现与 `admin` 等价（均通过 `s.admin` 中间件和前端 `isAdmin()`） | 分配给日常运维人员，后续可按需收窄权限 |
-| `user` | 只读管理接口（概览/设置/客户端/Token/审计），无写权限 | 查看运行状态，或作为 Agent/Visitor 的隧道登录账号（需配合 token 授权） |
+| `user` | 只读管理接口（概览/设置/客户端/审计），无写权限 | 查看运行状态，或作为 Agent/Visitor 的隧道登录账号 |
 
-登录 `tunnel-admin` 获取 JWT（12 小时）；Agent / Visitor 使用同一账号密码 + token 登录并签发含 `UserID / ClientID / TokenID / Role` 的 JWT，再建立 WSS 会话。Token 可绑定客户端、授权用户集合与网段 ACL，服务端在每条业务流打开前统一做 ACL 决策并记审计。
+登录 `tunnel-admin` 获取 JWT（12 小时）；Agent / Visitor 使用同一账号密码登录服务端，Agent 自行设置配对 token 并在登录时上报，服务端登记并绑定到该客户端；任意已登录用户输入同一 token 即可配对访问。服务端在每条业务流打开前按已登记 token、在线客户端、网段与配额做 ACL 决策并记审计。
 
 ### 3. 安全与部署模型
 
@@ -48,8 +48,8 @@ TunnelFly 是一套基于 **WSS + yamux 反向隧道** 的内网穿透系统：�
 tunnel-fly/
 ├── tunnel-server/   # 独立 Go module：网关、REST API、ACL、SQLite、端口分配（详见其 README.md）
 ├── tunnel-client/   # CLI 守护进程 + Windows Wails3 桌面 GUI（详见其 README.md）
+│   └── tests/       # 跨模块端到端集成测试（e2e_test.go，独立 module tunnel-client/tests）
 ├── tunnel-admin/    # React + TS + Vite Web 控制台（详见其 README.md）
-├── tests/           # 跨模块端到端集成测试（e2e_test.go）
 ├── docs/            # 需求澄清、可行性调研、总体架构、详细设计与协议、主机代理方案
 ├── .github/workflows/build.yml  # tunnel-client 构建与 Release 发布
 └── docker-compose.yml           # tunnel-server + tunnel-admin 一键编排
@@ -66,8 +66,7 @@ cp tunnel-server/config.yml.example tunnel-server/config.yml
 docker compose up -d --build
 
 # 3. 用 config.yml 中的 admin_user / admin_password 登录管理页面
-#    在「用户管理」创建 Agent/Visitor 账号，在「Token 与 ACL」创建配对 token
-#    并绑定客户端、授权用户与网段端口策略
+#    在「用户管理」创建 Agent/Visitor 账号（无需在管理端签发 token）
 
 # 4. 启动被控端与访问端
 cd tunnel-client

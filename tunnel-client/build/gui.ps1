@@ -60,7 +60,7 @@ try {
 
     # ---- 4. Pure-Go build of the GUI entry ----
     Write-Host "==> Building $output"
-    go build -trimpath -ldflags "-s -w -H windowsgui -X tunnel-fly-desktop/internal/selfupdate.Version=$version" -o $output .
+    go build -trimpath -ldflags "-s -w -H windowsgui -X tunnel-client/desktop/internal/selfupdate.Version=$version" -o $output .
     if ($LASTEXITCODE -ne 0) { throw "go build failed" }
 }
 finally {
@@ -97,3 +97,19 @@ if (-not (Test-Path $svcOut)) {
     }
 }
 Write-Host "Privileged service binary ready: $svcOut"
+
+# ---- 7. Ship WinTUN DLL side-by-side with the privileged service ----
+# golang.zx2c4.com/wintun loads "wintun.dll" from the service executable's
+# directory (or System32) via LoadLibraryEx. The service also embeds the DLL
+# and extracts it on startup, but shipping it avoids any first-run write.
+$wintunSrc = if ($arch -eq "arm64") {
+    Join-Path (Get-Location) "internal/visitor/wintun/wintun-arm64.dll"
+} else {
+    Join-Path (Get-Location) "internal/visitor/wintun/wintun-amd64.dll"
+}
+$wintunOut = Join-Path $dist "wintun.dll"
+if (-not (Test-Path $wintunSrc)) {
+    throw "WinTUN DLL missing: $wintunSrc"
+}
+Copy-Item -Force $wintunSrc $wintunOut
+Write-Host "WinTUN DLL ready: $wintunOut"

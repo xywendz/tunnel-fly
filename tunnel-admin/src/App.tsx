@@ -3,16 +3,14 @@ import { api, clearSession, getRole, getToken, isAdmin, SESSION_EXPIRED_EVENT, s
 import Dashboard from './pages/Dashboard'
 import Users from './pages/Users'
 import Clients from './pages/Clients'
-import Tokens from './pages/Tokens'
 import Audit from './pages/Audit'
 import Settings from './pages/Settings'
 
-type Tab = 'dashboard' | 'users' | 'clients' | 'tokens' | 'audit' | 'settings'
+type Tab = 'dashboard' | 'users' | 'clients' | 'audit' | 'settings'
 
 const NAV: { id: Tab; label: string }[] = [
   { id: 'dashboard', label: '总览' },
   { id: 'clients', label: '客户端' },
-  { id: 'tokens', label: 'Token 与 ACL' },
   { id: 'users', label: '用户管理' },
   { id: 'audit', label: '审计日志' },
   { id: 'settings', label: '系统设置' },
@@ -143,7 +141,6 @@ export default function App() {
           <ErrorBoundary key={tab}>
             {tab === 'dashboard' && <Dashboard canEdit={canEdit} notify={notify} />}
             {tab === 'clients' && <Clients canEdit={canEdit} notify={notify} />}
-            {tab === 'tokens' && <Tokens canEdit={canEdit} notify={notify} />}
             {tab === 'users' && <Users canEdit={canEdit} notify={notify} />}
             {tab === 'audit' && <Audit canEdit={canEdit} notify={notify} />}
             {tab === 'settings' && <Settings canEdit={canEdit} notify={notify} />}

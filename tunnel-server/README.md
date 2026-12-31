@@ -11,25 +11,25 @@ TunnelFly 服务端：独立 Go module（`module tunnel-server`），纯后端�
 | 用户（User） | 管理控制台与隧道登录账号，密码 Argon2id 哈希，登录签发 12 小时 JWT；`role` 为 `admin` / `operator` / `user`，`status` 可启停用 |
 | 被控端（Agent） | 主动外连 `GET /tunnel/agent`（WSS），注册客户端信息、暴露服务与可达网段；无需内网入站端口 |
 | 访问端（Visitor） | 通过 `POST /api/v1/visitor/login` 用账号 + 目标 token 配对，连接 `GET /tunnel/visitor`，由服务端中心路由到对应被控端 |
-| Token | 配对凭证，仅存加盐哈希；可绑定 `client_id`、设置过期时间、授权用户集合（`token_grants`）与网段 ACL（`token_route_acl`） |
+| Token | 由 Agent 自行设置并在登录时上报的配对凭证，仅存加盐哈希并绑定到该 `client_id`（先到先得）；已登录用户输入同一 token 即可配对访问，无需管理端签发 |
 | 服务（Service） | Agent 声明的单服务映射（协议、本地 IP:port、期望公网端口、来源 CIDR/并发/带宽策略）；服务端从 `port_start..port_end` 分配公网端口并动态监听 |
-| 网段路由（Route） | Agent 声明的内网 CIDR + 端口策略；与 token 网段 ACL 取交集后下发给访问端，实现「直接输内网 IP:port」透明代理 |
+| 网段路由（Route） | Agent 声明的内网 CIDR + 端口策略，下发给持有同一配对 token 的访问端，实现「直接输内网 IP:port」透明代理 |
 | 审计（Audit） | 记录连接、流打开/关闭、拒绝原因（含 `src/dst IP:port`、用户/客户端/服务/路由 ID、字节数、时长） |
 
 ### 2. 用户角色与权限
 
 | 角色 | 管理 API 权限 | 典型用法 |
 |---|---|---|
-| `admin` | 全部读写：用户增删改查/角色分配、系统设置、踢下线、删除客户端、Token 创建/吊销/授权/ACL、审计查询 | 首次启动由 `config.yml` 的 `admin_user` / `admin_password` 创建，负责系统管理与授权 |
+| `admin` | 全部读写：用户增删改查/角色分配、系统设置、踢下线、删除客户端、审计查询 | 首次启动由 `config.yml` 的 `admin_user` / `admin_password` 创建，负责系统管理 |
 | `operator` | 当前实现中与 `admin` 等价（均通过 `s.admin` 中间件与前端 `isAdmin()`） | 可作为日常运维账号分配，后续可按策略收窄权限 |
-| `user` | 只读：概览、设置读取、客户端/服务/路由、Token 与审计查询；所有写操作返回 `admin role required` | 仅查看状态与审计，或作为 Agent/Visitor 的隧道登录账号（配合 token 授权） |
+| `user` | 只读：概览、设置读取、客户端/服务/路由、审计查询；所有写操作返回 `admin role required` | 仅查看状态与审计，或作为 Agent/Visitor 的隧道登录账号 |
 
-Agent 与 Visitor 的隧道登录同样使用用户账号 + 密码 + token：服务端校验账号密码与 token 有效性后签发带 `UserID / ClientID / TokenID / Role` 的 JWT，再建立 WSS 会话。
+Agent 与 Visitor 的隧道登录使用用户账号 + 密码：Agent 自行设置配对 token 并在 `POST /api/v1/agent/login` 上报，服务端登记并绑定到该客户端；任意已登录用户凭同一 token 经 `POST /api/v1/visitor/login` 配对，服务端签发带 `UserID / ClientID / TokenID / Role` 的 JWT，再建立 WSS 会话。
 
 ### 3. 两种接入模式
 
 1. **公网端口映射（单服务）**：外部客户端连接服务端分配的公网端口 → 服务端按 `service_id` 做 ACL 决策 → 在 Agent yamux 会话上打开流 → Agent 二次校验目标白名单并拨号本地服务 → 双向透传。
-2. **主机透明代理（网段）**：访问端创建 TUN 虚拟网卡并按服务端计算的「Agent 声明网段 ∩ token 网段 ACL」下发分流路由 → 任意 TCP 应用直接访问内网 IP:port → 服务端与 Agent 双重校验目标后转发。
+2. **主机透明代理（网段）**：访问端创建 TUN 虚拟网卡并按服务端下发的「该被控端声明网段」配置分流路由 → 任意 TCP 应用直接访问内网 IP:port → 服务端与 Agent 双重校验目标后转发。
 
 ## 二、架构设计
 
@@ -53,7 +53,7 @@ tunnel-server/
 
 - **统一入口**：单一 HTTPS 监听（默认 `:8443`，Docker 映射宿主机 `443`）承载 REST API（`/api/v1/*`）、Agent WSS（`/tunnel/agent`）、Visitor WSS（`/tunnel/visitor`）、健康检查（`/health`）；公网端口池默认 `10000-10100`。
 - **会话模型**：Session Registry 维护 `client_id → {yamux.Session, user_id, token_hash, services[], routes[], last_seen, stats}`；Agent=`yamux.Client`、Server=`yamux.Server`；Visitor=`yamux.Client`、Server=`yamux.Server`。
-- **统一授权**：每条业务流打开前经 `acl.Engine.Authorize` 决策（token 有效性、用户授权、服务/网段状态、协议、来源 CIDR、并发数与新建流速率），结果写入审计。
+- **统一授权**：每条业务流打开前经 `acl.Engine.Authorize` 决策（已登记 token 与绑定客户端、服务/网段状态、协议、来源 CIDR、并发数与新建流速率），结果写入审计。
 - **安全**：全链路 TLS 1.3、口令 Argon2id、JWT 12h、token 仅存哈希、服务端与 Agent 双端目标白名单、断线 fail-closed；`tunnel-client/build/gencert` 在编译时生成 CA 与服务端证书，CA 内嵌于客户端、服务端证书内嵌于服务端，未显式挂载 `cert_file`/`key_file` 时由服务端写入 `db_path` 同级 `certs/` 并加载，客户端无需配置证书。
 
 ## 三、快速开始
@@ -73,6 +73,6 @@ cp tunnel-server/config.yml.example tunnel-server/config.yml
 docker compose up -d --build
 ```
 
-主要 REST API：`POST /api/v1/auth/login`、`GET/PUT /api/v1/settings`、`GET/POST/PUT/DELETE /api/v1/users`、`GET/DELETE /api/v1/clients`、`POST /api/v1/clients/{id}/disconnect`、`GET/POST /api/v1/tokens`、`PUT /api/v1/tokens/{id}/grants`、`GET/PUT /api/v1/tokens/{id}/routes`、`GET /api/v1/audit`、`GET /api/v1/stats/overview`。所有业务接口（除登录与健康检查）要求 `Authorization: Bearer <JWT>`。
+主要 REST API：`POST /api/v1/auth/login`、`GET/PUT /api/v1/settings`、`GET/POST/PUT/DELETE /api/v1/users`、`GET/DELETE /api/v1/clients`、`POST /api/v1/clients/{id}/disconnect`、`GET/POST /api/v1/clients/{id}/services|routes`、`POST /api/v1/agent/login`（Agent 上报配对 token）、`POST /api/v1/visitor/login`（凭配对 token 连接被控端）、`GET /api/v1/audit`、`GET /api/v1/stats/overview`。所有业务接口（除登录与健康检查）要求 `Authorization: Bearer <JWT>`。
 
 测试：`GOWORK=off go test ./...`。更完整的协议与部署设计见仓库 `docs/` 目录。

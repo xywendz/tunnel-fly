@@ -11,8 +11,8 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
-	"tunnel-client/pkg/protocol"
-	"tunnel-client/pkg/transport"
+	"tunnel-client/internal/protocol"
+	"tunnel-client/internal/transport"
 )
 
 // SystemService owns the machine-wide server address, TLS settings and user
@@ -25,20 +25,25 @@ type SystemService struct {
 	password       string
 	role           string
 	loggedIn       bool
+	loginError     string
 	end            ControlledEnd
 	visitor        VisitorConfig
 	visitorTargets VisitorTargets
+	onLogin        func(uint64)
 	onLogout       func()
+	epoch          uint64
 }
 
 func (s *SystemService) setApp(app *application.App) { s.app = app }
 
-// Load restores persisted settings into memory.
+// Load restores persisted settings (including the locally saved user
+// credentials) into memory. The GUI uses them to log in automatically so the
+// agent and visitor pages never need a second address or login form.
 func (s *SystemService) Load() SystemConfig {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	sys, password, end, vis, targets, err := LoadConfig()
 	if err != nil {
+		s.mu.Unlock()
 		if s.app != nil {
 			s.app.Event.Emit("log", "[System] 读取配置失败: "+err.Error())
 		}
@@ -49,43 +54,87 @@ func (s *SystemService) Load() SystemConfig {
 	s.end = end
 	s.visitor = vis
 	s.visitorTargets = targets
+	s.loggedIn = false
+	s.loginError = ""
 	s.emitStatusLocked()
+	s.mu.Unlock()
 	return s.sys
 }
 
-// Save persists system settings (server address / TLS / remember preference).
+// Save persists system settings (server address / locally saved credentials).
+// Changing the server address invalidates the runtime session; the GUI will
+// re-authenticate automatically using the saved credentials.
 func (s *SystemService) Save(sys SystemConfig) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if strings.TrimSpace(sys.ServerAddress) == "" {
+	addr := strings.TrimSpace(sys.ServerAddress)
+	if addr == "" {
+		s.mu.Unlock()
 		return fmt.Errorf("服务端地址不能为空")
 	}
-	s.sys = sys
+	changed := addr != s.sys.ServerAddress
+	s.sys.ServerAddress = addr
+	if u := strings.TrimSpace(sys.Username); u != "" {
+		s.sys.Username = u
+	}
+	if sys.Password != "" {
+		s.password = sys.Password
+	}
+	s.sys.Password = s.password
+	s.sys.Remember = true
+	if changed {
+		s.loggedIn = false
+		s.role = ""
+		s.loginError = ""
+		s.epoch++
+	}
 	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	s.emitStatusLocked()
+	s.mu.Unlock()
 	return nil
 }
 
-// Login authenticates the user against the configured server. It is a user
-// login action, independent of any controlled-end token.
+// Login authenticates the user against the configured server and keeps the
+// username/password locally (DPAPI-encrypted) so future starts log in silently.
 func (s *SystemService) Login(username, password string) (LoginResult, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	username = strings.TrimSpace(username)
+	s.sys.Username = username
+	s.sys.Password = password
+	s.password = password
+	s.sys.Remember = true
 	if s.sys.ServerAddress == "" || username == "" || password == "" {
-		return LoginResult{OK: false, Message: "请先填写服务端地址、用户名和密码"}, nil
+		s.loggedIn = false
+		s.role = ""
+		s.loginError = "请先填写服务端地址、用户名和密码"
+		_ = s.persistLocked()
+		s.emitStatusLocked()
+		s.mu.Unlock()
+		return LoginResult{OK: false, Message: s.loginError}, nil
 	}
 	tlsCfg, err := transport.ClientTLSConfig(nil, false)
 	if err != nil {
-		return LoginResult{OK: false, Message: "TLS 配置失败: " + err.Error()}, nil
+		s.loggedIn = false
+		s.role = ""
+		s.loginError = "TLS 配置失败: " + err.Error()
+		_ = s.persistLocked()
+		s.emitStatusLocked()
+		s.mu.Unlock()
+		return LoginResult{OK: false, Message: s.loginError}, nil
 	}
 	body, _ := json.Marshal(map[string]string{"username": username, "password": password})
 	client := &http.Client{Transport: transport.HTTPClient(tlsCfg).Transport, Timeout: 15 * time.Second}
 	resp, err := client.Post(transport.HTTPBase(s.sys.ServerAddress)+"/api/v1/auth/login", "application/json", bytes.NewReader(body))
 	if err != nil {
-		return LoginResult{OK: false, Message: "连接服务端失败: " + err.Error()}, nil
+		s.loggedIn = false
+		s.role = ""
+		s.loginError = "连接服务端失败: " + err.Error()
+		_ = s.persistLocked()
+		s.emitStatusLocked()
+		s.mu.Unlock()
+		return LoginResult{OK: false, Message: s.loginError}, nil
 	}
 	defer resp.Body.Close()
 	var out struct {
@@ -97,34 +146,64 @@ func (s *SystemService) Login(username, password string) (LoginResult, error) {
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return LoginResult{OK: false, Message: "服务端响应异常: " + err.Error()}, nil
+		s.loggedIn = false
+		s.role = ""
+		s.loginError = "服务端响应异常: " + err.Error()
+		_ = s.persistLocked()
+		s.emitStatusLocked()
+		s.mu.Unlock()
+		return LoginResult{OK: false, Message: s.loginError}, nil
 	}
 	if out.Code != 0 || out.Data.AccessToken == "" {
-		return LoginResult{OK: false, Message: "登录失败: " + out.Message}, nil
+		s.loggedIn = false
+		s.role = ""
+		s.loginError = "登录失败: " + out.Message
+		_ = s.persistLocked()
+		s.emitStatusLocked()
+		s.mu.Unlock()
+		return LoginResult{OK: false, Message: s.loginError}, nil
 	}
 	s.loggedIn = true
 	s.role = out.Data.Role
-	s.sys.Username = username
-	s.password = password
+	s.loginError = ""
 	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
 		return LoginResult{OK: false, Message: "保存登录状态失败: " + err.Error()}, nil
 	}
+	s.epoch++
 	s.emitStatusLocked()
+	epoch := s.epoch
+	s.mu.Unlock()
+	// Logging in brings the local controlled-end agent online automatically so
+	// the client is immediately visible in the admin console. Run asynchronously
+	// to keep the login response snappy; the callback checks the session epoch
+	// before publishing the agent.
+	if s.onLogin != nil {
+		go s.onLogin(epoch)
+	}
 	return LoginResult{OK: true, Role: out.Data.Role, Message: "登录成功"}, nil
 }
 
-// Logout clears the in-memory user session.
+// Logout clears the runtime user session and stops the local agent while
+// keeping the locally saved credentials so the next start logs in silently.
 func (s *SystemService) Logout() {
 	s.mu.Lock()
 	s.loggedIn = false
-	s.password = ""
 	s.role = ""
+	s.loginError = ""
+	s.epoch++
 	_ = s.persistLocked()
 	s.emitStatusLocked()
 	s.mu.Unlock()
 	if s.onLogout != nil {
 		s.onLogout()
 	}
+}
+
+func (s *SystemService) sessionEpoch() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.epoch
 }
 
 // Status returns the current user login state.
@@ -135,7 +214,7 @@ func (s *SystemService) Status() SystemStatus {
 }
 
 func (s *SystemService) statusLocked() SystemStatus {
-	return SystemStatus{LoggedIn: s.loggedIn, Username: s.sys.Username, Role: s.role}
+	return SystemStatus{LoggedIn: s.loggedIn, Username: s.sys.Username, Role: s.role, Error: s.loginError}
 }
 
 // GetEnd returns the single controlled-end configuration of this client.

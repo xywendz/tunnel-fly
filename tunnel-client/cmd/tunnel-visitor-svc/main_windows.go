@@ -2,10 +2,11 @@
 
 // Command tunnel-visitor-svc is the Windows LocalSystem visitor service that owns
 // the WinTUN adapter, split routes and host traffic proxy engine. The unprivileged
-// Wails3 GUI controls it over the local named pipe (tunnel-client/pkg/ipc).
+// Wails3 GUI controls it over the local named pipe (tunnel-client/internal/ipc).
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -19,9 +20,9 @@ import (
 	"golang.org/x/sys/windows/svc"
 	"gopkg.in/yaml.v3"
 
-	"tunnel-client/pkg/ipc"
-	"tunnel-client/pkg/protocol"
-	"tunnel-client/pkg/visitor"
+	"tunnel-client/internal/ipc"
+	"tunnel-client/internal/protocol"
+	"tunnel-client/internal/visitor"
 )
 
 const serviceName = "TunnelFlyVisitor"
@@ -46,7 +47,59 @@ func main() {
 	}
 }
 
+// ensurePrivilegedInteractive prevents an interactive (non-service) copy from
+// hijacking the LocalSystem service's named pipe or locking itself out of the
+// restricted C:\ProgramData\TunnelFly\visitor.yaml config.
+func ensurePrivilegedInteractive() error {
+	if running, err := isServiceRunning(serviceName); err == nil && running {
+		return fmt.Errorf("%s 服务已在运行，请通过 GUI 控制该服务，不要直接运行本程序", serviceName)
+	}
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
+		return fmt.Errorf("open process token: %w", err)
+	}
+	defer tok.Close()
+	user, err := tok.GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("query token user: %w", err)
+	}
+	systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err == nil && windows.EqualSid(user.User.Sid, systemSID) {
+		return nil
+	}
+	if !tok.IsElevated() {
+		return fmt.Errorf("需要 LocalSystem 或管理员权限：请通过 GUI「一键安装服务」启动 %s 服务，或在管理员终端运行本程序", serviceName)
+	}
+	return nil
+}
+
+func isServiceRunning(name string) (bool, error) {
+	mgr, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseServiceHandle(mgr)
+	p, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return false, err
+	}
+	s, err := windows.OpenService(mgr, p, windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseServiceHandle(s)
+	var st windows.SERVICE_STATUS
+	if err := windows.QueryServiceStatus(s, &st); err != nil {
+		return false, err
+	}
+	return st.CurrentState == windows.SERVICE_RUNNING || st.CurrentState == windows.SERVICE_START_PENDING, nil
+}
+
 func runInteractive(path string) {
+	if err := ensurePrivilegedInteractive(); err != nil {
+		slog.Error("refuse to start visitor service interactively", "err", err)
+		os.Exit(1)
+	}
 	ctrl := newController(path)
 	defer ctrl.stopIPC()
 	go func() {
@@ -233,6 +286,9 @@ func writeRestrictedConfig(path string, cfg *visitor.Config) error {
 		return err
 	}
 	if err := os.WriteFile(path, b, 0o600); err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return fmt.Errorf("写入受限配置 %s 被拒绝，需要 LocalSystem 服务或管理员权限: %w", path, err)
+		}
 		return err
 	}
 	sd, err := windows.SecurityDescriptorFromString(restrictedConfigSDDL)

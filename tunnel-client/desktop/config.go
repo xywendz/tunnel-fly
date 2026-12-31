@@ -5,8 +5,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"tunnel-client/pkg/ipc"
-	"tunnel-client/pkg/protocol"
+	"tunnel-client/internal/ipc"
+	"tunnel-client/internal/protocol"
 )
 
 type storedEnd struct {
@@ -93,9 +93,11 @@ func LoadConfig() (SystemConfig, string, ControlledEnd, VisitorConfig, VisitorTa
 	if sys.ServerAddress == "" {
 		sys.ServerAddress = defaultSystemConfig().ServerAddress
 	}
-	if sys.Remember {
-		password, _ = dpapiUnprotect(sc.PasswordEnc)
-	}
+	// Credentials are always kept locally (DPAPI-encrypted on disk) so the GUI
+	// can restore the login form and re-authenticate without user interaction.
+	password, _ = dpapiUnprotect(sc.PasswordEnc)
+	sys.Password = password
+	sys.Remember = true
 	vis = sc.Visitor
 	legacyVisitor := vis.Mode == ""
 	if legacyVisitor {
@@ -160,12 +162,15 @@ func SaveConfig(sys SystemConfig, password string, end ControlledEnd, vis Visito
 	if err != nil {
 		return err
 	}
+	// Never serialize the decrypted Password field into config.json.
+	sys.Password = ""
+	sys.Remember = true
 	sc := storedConfig{
 		SystemConfig:    sys,
 		Visitor:         vis,
 		VisitorSelected: targets.Selected,
 	}
-	if sys.Remember {
+	if password != "" {
 		sc.PasswordEnc, err = dpapiProtect(password)
 		if err != nil {
 			return err

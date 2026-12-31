@@ -1,8 +1,8 @@
 package server
 
 import (
-	"database/sql"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -239,157 +239,71 @@ func (s *Server) apiClientRoutes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 0, "ok", routes)
 }
 
-func (s *Server) apiListTokens(w http.ResponseWriter, r *http.Request) {
-	tokens, err := s.st.ListTokens()
-	if err != nil {
-		writeJSON(w, protocol.ErrInternal, err.Error(), nil)
-		return
-	}
-	for i := range tokens {
-		tokens[i].SecretHash = "***"
-	}
-	writeJSON(w, 0, "ok", tokens)
+type visitorView struct {
+	ID            string    `json:"id"`
+	UserID        int64     `json:"user_id"`
+	Username      string    `json:"username"`
+	TokenID       int64     `json:"token_id"`
+	ClientID      uint32    `json:"client_id"`
+	ClientName    string    `json:"client_name"`
+	RemoteIP      string    `json:"remote_ip"`
+	AccessMode    string    `json:"access_mode"`
+	StartedAt     time.Time `json:"started_at"`
+	ActiveStreams int64     `json:"active_streams"`
 }
 
-func (s *Server) apiCreateToken(w http.ResponseWriter, r *http.Request) {
-	c, err := s.authenticate(r)
-	if err != nil {
-		writeJSON(w, protocol.ErrAuthFailed, err.Error(), nil)
-		return
-	}
-	var req struct {
-		Name      string   `json:"name"`
-		ClientID  *int64   `json:"client_id"`
-		GrantIDs  []int64  `json:"grant_user_ids"`
-		ExpiresIn int      `json:"expires_in_seconds"`
-	}
-	if err := decodeJSON(r, &req); err != nil || req.Name == "" {
-		writeJSON(w, protocol.ErrAuthFailed, "name required", nil)
-		return
-	}
-	raw, err := auth.NewToken()
-	if err != nil {
-		writeJSON(w, protocol.ErrInternal, err.Error(), nil)
-		return
-	}
-	t := &store.Token{Name: req.Name, SecretHash: auth.HashToken(s.pepper, raw), OwnerUserID: c.UserID}
-	if req.ClientID != nil {
-		t.ClientID = nullInt64(*req.ClientID)
-	}
-	if req.ExpiresIn > 0 {
-		t.ExpiresAt = sql.NullTime{Time: time.Now().UTC().Add(time.Duration(req.ExpiresIn) * time.Second), Valid: true}
-	}
-	grants := append([]int64{c.UserID}, req.GrantIDs...)
-	if err := s.st.CreateToken(t, grants); err != nil {
-		writeJSON(w, protocol.ErrInternal, err.Error(), nil)
-		return
-	}
-	writeJSON(w, 0, "ok", map[string]any{"id": t.ID, "name": t.Name, "token": raw, "client_id": t.ClientID})
-}
-
-func (s *Server) apiRevokeToken(w http.ResponseWriter, r *http.Request) {
-	id, err := pathID(r)
-	if err != nil {
-		writeJSON(w, protocol.ErrAuthFailed, "invalid id", nil)
-		return
-	}
-	if err := s.st.RevokeToken(id); err != nil {
-		writeJSON(w, protocol.ErrInternal, err.Error(), nil)
-		return
-	}
-	writeJSON(w, 0, "ok", nil)
-}
-
-func (s *Server) apiSetTokenGrants(w http.ResponseWriter, r *http.Request) {
-	id, err := pathID(r)
-	if err != nil {
-		writeJSON(w, protocol.ErrAuthFailed, "invalid id", nil)
-		return
-	}
-	var req struct {
-		UserIDs []int64 `json:"user_ids"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeJSON(w, protocol.ErrAuthFailed, err.Error(), nil)
-		return
-	}
-	if err := s.st.SetTokenGrants(id, req.UserIDs); err != nil {
-		writeJSON(w, protocol.ErrInternal, err.Error(), nil)
-		return
-	}
-	writeJSON(w, 0, "ok", nil)
-}
-
-func (s *Server) apiGetTokenRoutes(w http.ResponseWriter, r *http.Request) {
-	id, err := pathID(r)
-	if err != nil {
-		writeJSON(w, protocol.ErrAuthFailed, "invalid id", nil)
-		return
-	}
-	rows, err := s.st.DB().Query(`SELECT client_route_id,port_policy,ports FROM token_route_acl WHERE token_id=?`, id)
-	if err != nil {
-		writeJSON(w, protocol.ErrInternal, err.Error(), nil)
-		return
-	}
-	defer rows.Close()
-	out := make([]map[string]any, 0)
-	for rows.Next() {
-		var routeID int64
-		var policy string
-		var ports sql.NullString
-		if err := rows.Scan(&routeID, &policy, &ports); err == nil {
-			out = append(out, map[string]any{"client_route_id": routeID, "port_policy": policy, "ports": ports.String})
+func (s *Server) apiListVisitors(w http.ResponseWriter, r *http.Request) {
+	clientNames := make(map[uint32]string)
+	if clients, err := s.st.ListClients(); err == nil {
+		for _, c := range clients {
+			clientNames[uint32(c.ID)] = c.Name
 		}
+	}
+	userNames := make(map[int64]string)
+	if users, err := s.st.ListUsers(); err == nil {
+		for _, u := range users {
+			userNames[u.ID] = u.Username
+		}
+	}
+
+	s.mu.RLock()
+	sessions := make([]*VisitorSession, 0, len(s.visitors))
+	for _, v := range s.visitors {
+		sessions = append(sessions, v)
+	}
+	s.mu.RUnlock()
+
+	sort.Slice(sessions, func(i, j int) bool {
+		return sessions[i].StartedAt.Before(sessions[j].StartedAt)
+	})
+	out := make([]visitorView, 0, len(sessions))
+	for _, v := range sessions {
+		out = append(out, visitorView{
+			ID:            v.ID,
+			UserID:        v.UserID,
+			Username:      userNames[v.UserID],
+			TokenID:       v.TokenID,
+			ClientID:      v.ClientID,
+			ClientName:    clientNames[v.ClientID],
+			RemoteIP:      v.RemoteIP,
+			AccessMode:    v.AccessMode,
+			StartedAt:     v.StartedAt,
+			ActiveStreams: v.ActiveStreams.Load(),
+		})
 	}
 	writeJSON(w, 0, "ok", out)
 }
 
-func (s *Server) apiSetTokenRoutes(w http.ResponseWriter, r *http.Request) {
-	id, err := pathID(r)
-	if err != nil {
-		writeJSON(w, protocol.ErrAuthFailed, "invalid id", nil)
-		return
+func (s *Server) apiDisconnectVisitor(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.mu.Lock()
+	v, ok := s.visitors[id]
+	if ok {
+		delete(s.visitors, id)
 	}
-	var req struct {
-		Rules []struct {
-			ClientRouteID uint32 `json:"client_route_id"`
-			PortPolicy    string `json:"port_policy"`
-			Ports         string `json:"ports"`
-		} `json:"rules"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeJSON(w, protocol.ErrAuthFailed, err.Error(), nil)
-		return
-	}
-	rules := make([]store.TokenRouteACL, 0, len(req.Rules))
-	for _, x := range req.Rules {
-		if x.PortPolicy != "all" && x.PortPolicy != "allow" && x.PortPolicy != "deny" {
-			writeJSON(w, protocol.ErrAuthFailed, "invalid port_policy", nil)
-			return
-		}
-		if _, err := auth.ParsePorts(x.Ports); err != nil {
-			writeJSON(w, protocol.ErrAuthFailed, err.Error(), nil)
-			return
-		}
-		rules = append(rules, store.TokenRouteACL{
-			TokenID: id, ClientRouteID: x.ClientRouteID,
-			PortPolicy: x.PortPolicy, Ports: nullString(x.Ports),
-		})
-	}
-	if err := s.st.SetTokenRouteACL(id, rules); err != nil {
-		writeJSON(w, protocol.ErrInternal, err.Error(), nil)
-		return
-	}
-	s.mu.RLock()
-	var clientIDs []uint32
-	for _, v := range s.visitors {
-		if v.TokenID == id {
-			clientIDs = append(clientIDs, v.ClientID)
-		}
-	}
-	s.mu.RUnlock()
-	for _, cid := range clientIDs {
-		s.pushRoutesToVisitors(cid)
+	s.mu.Unlock()
+	if ok && v.Session != nil {
+		_ = v.Session.Close()
 	}
 	writeJSON(w, 0, "ok", nil)
 }

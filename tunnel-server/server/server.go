@@ -52,6 +52,7 @@ type VisitorSession struct {
 	ClientID      uint32
 	RemoteIP      string
 	AccessMode    string
+	StartedAt     time.Time
 	Session       *yamux.Session
 	control       net.Conn
 	ActiveStreams atomic.Int64
@@ -220,12 +221,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/clients/{id}/disconnect", s.admin(s.apiDisconnectClient))
 	mux.HandleFunc("GET /api/v1/clients/{id}/services", s.auth(s.apiClientServices))
 	mux.HandleFunc("GET /api/v1/clients/{id}/routes", s.auth(s.apiClientRoutes))
-	mux.HandleFunc("GET /api/v1/tokens", s.auth(s.apiListTokens))
-	mux.HandleFunc("POST /api/v1/tokens", s.admin(s.apiCreateToken))
-	mux.HandleFunc("DELETE /api/v1/tokens/{id}", s.admin(s.apiRevokeToken))
-	mux.HandleFunc("PUT /api/v1/tokens/{id}/grants", s.admin(s.apiSetTokenGrants))
-	mux.HandleFunc("GET /api/v1/tokens/{id}/routes", s.auth(s.apiGetTokenRoutes))
-	mux.HandleFunc("PUT /api/v1/tokens/{id}/routes", s.admin(s.apiSetTokenRoutes))
+	mux.HandleFunc("GET /api/v1/visitors", s.auth(s.apiListVisitors))
+	mux.HandleFunc("POST /api/v1/visitors/{id}/disconnect", s.admin(s.apiDisconnectVisitor))
 	mux.HandleFunc("GET /api/v1/audit", s.auth(s.apiAudit))
 	mux.HandleFunc("GET /api/v1/stats/overview", s.auth(s.apiStats))
 	mux.HandleFunc("POST /api/v1/agent/login", s.apiAgentLogin)
@@ -330,27 +327,40 @@ func (s *Server) apiAgentLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, protocol.ErrAuthFailed, protocol.ErrorMessage(protocol.ErrAuthFailed), nil)
 		return
 	}
-	hash := auth.HashToken(s.pepper, req.Token)
-	if _, err := s.st.TokenByHash(hash); err != nil {
-		writeJSON(w, protocol.ErrTokenInvalid, protocol.ErrorMessage(protocol.ErrTokenInvalid), nil)
+	token := strings.TrimSpace(req.Token)
+	if token == "" {
+		writeJSON(w, protocol.ErrTokenInvalid, "请先在 Agent 端设置配对 token", nil)
 		return
 	}
+	hash := auth.HashToken(s.pepper, token)
 	if req.ClientName == "" {
 		req.ClientName = "agent-" + strconv.FormatInt(u.ID, 10)
 	}
-	c := &store.Client{UserID: u.ID, Name: req.ClientName, OS: req.OS, Arch: req.Arch, Version: req.Version, LastIP: remoteIP(r)}
+	// First-come-first-served: reject a token already owned by another client
+	// before creating any client row, so a rejected agent leaves no phantom row.
+	var boundClientID, existingClientID int64
+	_ = s.st.DB().QueryRow(`SELECT client_id FROM tokens WHERE secret_hash=?`, hash).Scan(&boundClientID)
+	_ = s.st.DB().QueryRow(`SELECT id FROM clients WHERE name=? AND user_id=?`, req.ClientName, u.ID).Scan(&existingClientID)
+	if boundClientID != 0 && (existingClientID == 0 || boundClientID != existingClientID) {
+		writeJSON(w, protocol.ErrTokenInvalid, "token 已被其他被控端占用，请更换 token", nil)
+		return
+	}
+	c := &store.Client{
+		UserID: u.ID, Name: req.ClientName, OS: req.OS, Arch: req.Arch,
+		Version: req.Version, LastIP: remoteIP(r),
+	}
 	if err := s.st.UpsertClient(c); err != nil {
 		writeJSON(w, protocol.ErrInternal, err.Error(), nil)
 		return
 	}
-	tok, err := s.st.ValidToken(hash, uint32(c.ID), u.ID)
+	// The Agent reports its own pairing token; the server registers it and
+	// binds it to this client (no admin pre-issuance required).
+	tok, err := s.st.RegisterAgentToken(hash, uint32(c.ID), u.ID)
 	if err != nil {
-		writeJSON(w, protocol.ErrTokenInvalid, err.Error(), nil)
+		writeJSON(w, protocol.ErrTokenInvalid, "token 登记失败: "+err.Error(), nil)
 		return
 	}
-	if !tok.ClientID.Valid {
-		_, _ = s.st.DB().Exec(`UPDATE tokens SET client_id=? WHERE id=? AND client_id IS NULL`, c.ID, tok.ID)
-	}
+	_, _ = s.st.DB().Exec(`UPDATE clients SET token_id=? WHERE id=?`, tok.ID, c.ID)
 	jwt, err := auth.SignJWT(s.jwtSecret, auth.Claims{
 		UserID: u.ID, ClientID: uint32(c.ID), TokenID: tok.ID, Role: u.Role, Subject: u.Username,
 	}, 24*time.Hour)
@@ -377,14 +387,16 @@ func (s *Server) apiVisitorLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, protocol.ErrAuthFailed, protocol.ErrorMessage(protocol.ErrAuthFailed), nil)
 		return
 	}
-	hash := auth.HashToken(s.pepper, req.Token)
-	tok, err := s.st.ValidTokenForVisitor(hash, u.ID)
-	if err != nil {
-		writeJSON(w, protocol.ErrTokenInvalid, err.Error(), nil)
+	token := strings.TrimSpace(req.Token)
+	if token == "" {
+		writeJSON(w, protocol.ErrTokenInvalid, "请输入被控端配对 token", nil)
 		return
 	}
-	if !tok.ClientID.Valid {
-		writeJSON(w, protocol.ErrClientOffline, "token not bound to an online client", nil)
+	hash := auth.HashToken(s.pepper, token)
+	// Any authenticated user who knows the Agent-reported token may pair to it.
+	tok, err := s.st.ValidTokenForVisitor(hash, u.ID)
+	if err != nil {
+		writeJSON(w, protocol.ErrTokenInvalid, protocol.ErrorMessage(protocol.ErrTokenInvalid), nil)
 		return
 	}
 	clientID := uint32(tok.ClientID.Int64)
@@ -805,7 +817,8 @@ func (s *Server) handleVisitorWSS(w http.ResponseWriter, r *http.Request) {
 	}
 	vs := &VisitorSession{
 		ID: randomID(), UserID: c.UserID, TokenID: c.TokenID, TokenHash: tok.SecretHash,
-		ClientID: c.ClientID, RemoteIP: remoteIP(r), AccessMode: "host_proxy", Session: yamuxSess,
+		ClientID: c.ClientID, RemoteIP: remoteIP(r), AccessMode: "host_proxy",
+		StartedAt: time.Now().UTC(), Session: yamuxSess,
 	}
 	s.mu.Lock()
 	s.visitors[vs.ID] = vs

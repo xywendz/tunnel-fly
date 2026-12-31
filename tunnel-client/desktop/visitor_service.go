@@ -5,8 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
-	"tunnel-client/pkg/ipc"
+	"tunnel-client/internal/ipc"
 )
 
 // VisitorService controls the privileged LocalSystem visitor service over the
@@ -18,22 +19,39 @@ type VisitorService struct {
 func (s *VisitorService) setSystem(sys *SystemService) { s.sys = sys }
 
 func callIPC(req ipc.Request) ServiceResult {
-	c, err := ipc.Dial()
-	if err != nil {
-		return ServiceResult{
-			OK:      false,
-			Message: "无法连接特权服务 TunnelFlyVisitor，请先以管理员权限安装并启动服务（访问端页面可一键安装或复制命令）：" + err.Error(),
+	// The privileged service's named pipe is briefly unavailable while it is
+	// being installed/restarted (e.g. right after "一键安装服务"). Retry
+	// transient failures and never surface the raw "No process is on the other
+	// end of the pipe" error to the user.
+	var lastErr error
+	for i := 0; i < 4; i++ {
+		c, err := ipc.Dial()
+		if err == nil {
+			resp, callErr := c.Call(req)
+			_ = c.Close()
+			if callErr == nil {
+				return ServiceResult{
+					OK: resp.OK, Message: resp.Message,
+					Status: resp.Status, Routes: resp.Routes,
+				}
+			}
+			lastErr = callErr
+			if !ipc.IsTransientPipeError(callErr) {
+				return ServiceResult{OK: false, Message: fmt.Sprintf("IPC 调用失败: %v", callErr)}
+			}
+		} else {
+			lastErr = err
+			if !ipc.IsTransientPipeError(err) {
+				return ServiceResult{OK: false, Message: "无法连接特权服务 TunnelFlyVisitor：" + err.Error()}
+			}
 		}
+		time.Sleep(150 * time.Millisecond)
 	}
-	defer c.Close()
-	resp, err := c.Call(req)
-	if err != nil {
-		return ServiceResult{OK: false, Message: fmt.Sprintf("IPC 调用失败: %v", err)}
+	msg := "特权服务 TunnelFlyVisitor 尚未就绪或正在重启，请稍后重试；若仍未启动，请点击「一键安装服务」或手动执行安装命令"
+	if lastErr != nil {
+		msg += "（" + lastErr.Error() + "）"
 	}
-	return ServiceResult{
-		OK: resp.OK, Message: resp.Message,
-		Status: resp.Status, Routes: resp.Routes,
-	}
+	return ServiceResult{OK: false, Message: msg}
 }
 
 func (s *VisitorService) GetStatus() ServiceResult {
@@ -110,8 +128,17 @@ func (s *VisitorService) InstallCommand() string {
 			break
 		}
 	}
+	// WinTUN's DLL is loaded from the service executable's directory, not the
+	// GUI's. Copy it alongside the service binary when they live in different
+	// folders. The service also embeds the DLL as a fallback.
+	copyDLL := ""
+	dll := filepath.Join(dir, "wintun.dll")
+	svcDLL := filepath.Join(filepath.Dir(svc), "wintun.dll")
+	if _, err := os.Stat(dll); err == nil && !strings.EqualFold(dll, svcDLL) {
+		copyDLL = fmt.Sprintf(`if not exist "%s" copy /Y "%s" "%s" >nul 2>nul & `, svcDLL, dll, svcDLL)
+	}
 	// Stop/delete any stale registration first so the command is idempotent.
 	return fmt.Sprintf(
-		`sc.exe stop TunnelFlyVisitor >nul 2>nul & sc.exe delete TunnelFlyVisitor >nul 2>nul & sc.exe create TunnelFlyVisitor binPath= "%s --config %s" start= auto obj= LocalSystem && sc.exe start TunnelFlyVisitor`,
-		svc, strings.ReplaceAll(ipc.ConfigPath, `"`, `\"`))
+		`%ssc.exe stop TunnelFlyVisitor >nul 2>nul & sc.exe delete TunnelFlyVisitor >nul 2>nul & sc.exe create TunnelFlyVisitor binPath= "%s --config %s" start= auto obj= LocalSystem && sc.exe start TunnelFlyVisitor`,
+		copyDLL, svc, strings.ReplaceAll(ipc.ConfigPath, `"`, `\"`))
 }

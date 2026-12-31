@@ -27,6 +27,19 @@ export interface Client {
   created_at: string
 }
 
+export interface VisitorSession {
+  id: string
+  user_id: number
+  username: string
+  token_id: number
+  client_id: number
+  client_name: string
+  remote_ip: string
+  access_mode: string
+  started_at: string
+  active_streams: number
+}
+
 export interface Service {
   id: number
   client_id: number
@@ -49,23 +62,6 @@ export interface Route {
   port_policy: 'all' | 'allow' | 'deny'
   ports: { String: string; Valid: boolean } | null
   enabled: boolean
-}
-
-export interface Token {
-  id: number
-  name: string
-  secret_hash: string
-  client_id: { Int64: number; Valid: boolean } | null
-  owner_user_id: number
-  expires_at: { Time: string; Valid: boolean } | null
-  status: string
-  created_at: string
-}
-
-export interface TokenRouteRule {
-  client_route_id: number
-  port_policy: 'all' | 'allow' | 'deny'
-  ports: string
 }
 
 export interface AuditEntry {
@@ -201,24 +197,8 @@ export const api = {
     requestList<Service>('GET', `/api/v1/clients/${id}/services`),
   clientRoutes: (id: number) =>
     requestList<Route>('GET', `/api/v1/clients/${id}/routes`),
-  tokens: () => requestList<Token>('GET', '/api/v1/tokens'),
-  createToken: (data: {
-    name: string
-    client_id?: number | null
-    grant_user_ids?: number[]
-    expires_in_seconds?: number
-  }) =>
-    request<{ id: number; name: string; token: string; client_id: unknown }>(
-      'POST',
-      '/api/v1/tokens',
-      data,
-    ),
-  revokeToken: (id: number) => request<null>('DELETE', `/api/v1/tokens/${id}`),
-  setTokenGrants: (id: number, user_ids: number[]) =>
-    request<null>('PUT', `/api/v1/tokens/${id}/grants`, { user_ids }),
-  getTokenRoutes: (id: number) =>
-    requestList<TokenRouteRule>('GET', `/api/v1/tokens/${id}/routes`),
-  setTokenRoutes: (id: number, rules: TokenRouteRule[]) =>
-    request<null>('PUT', `/api/v1/tokens/${id}/routes`, { rules }),
+  visitors: () => requestList<VisitorSession>('GET', '/api/v1/visitors'),
+  disconnectVisitor: (id: string) =>
+    request<null>('POST', `/api/v1/visitors/${encodeURIComponent(id)}/disconnect`),
   audit: (limit = 100) => requestList<AuditEntry>('GET', `/api/v1/audit?limit=${limit}`),
 }

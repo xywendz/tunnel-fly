@@ -1,15 +1,19 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
-	"tunnel-client/pkg/agent"
-	"tunnel-client/pkg/protocol"
+	"tunnel-client/internal/agent"
+	"tunnel-client/internal/protocol"
 )
 
 var (
@@ -40,6 +44,7 @@ type AgentService struct {
 	app   *application.App
 	sys   *SystemService
 	agent *agent.Agent
+	gen   uint64
 }
 
 func (s *AgentService) setApp(app *application.App)  { s.app = app }
@@ -56,30 +61,82 @@ func (s *AgentService) Status() ControlledEndStatus {
 		if st.ClientID != 0 {
 			st.Detail = "已连接服务端"
 		} else {
-			st.Detail = "连接中（请核对服务端地址、登录凭据与 token）"
+			st.Error = s.agent.LastError()
+			if st.Error != "" {
+				st.Detail = "连接失败：" + st.Error
+			} else {
+				st.Detail = "连接中（请核对服务端地址、登录凭据与 token）"
+			}
 		}
 	}
 	return st
 }
 
+// startAfterLogin brings the controlled-end agent online right after a
+// successful user login. Without a saved pairing token it generates and
+// persists one so the client can be paired from the visitor page.
+func (s *AgentService) startAfterLogin(epoch uint64) {
+	end := s.sys.GetEnd()
+	if strings.TrimSpace(end.Token) == "" {
+		tok, err := randomAgentToken()
+		if err != nil {
+			s.emit("[Agent] 生成配对 token 失败: " + err.Error())
+			return
+		}
+		end.Token = tok
+		if err := s.sys.SaveEnd(end); err != nil {
+			s.emit("[Agent] 保存配对 token 失败: " + err.Error())
+			return
+		}
+	}
+	if err := s.start(end, epoch); err != nil && s.sys.sessionEpoch() == epoch {
+		s.emit("[Agent] 登录后自动上线失败: " + err.Error())
+	}
+}
+
+func (s *AgentService) emit(line string) {
+	if s.app != nil {
+		s.app.Event.Emit("log", line)
+	}
+}
+
+func randomAgentToken() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return "tkn_" + hex.EncodeToString(b), nil
+}
+
 // Start starts the local controlled-end agent with its token and route declarations.
 func (s *AgentService) Start(end ControlledEnd) error {
+	return s.start(end, 0)
+}
+
+func (s *AgentService) start(end ControlledEnd, epoch uint64) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.gen++
+	gen := s.gen
 	snap := s.sys.snapshot()
 	if !snap.loggedIn {
+		s.mu.Unlock()
 		return errNotLoggedIn
 	}
 	if strings.TrimSpace(end.Token) == "" {
+		s.mu.Unlock()
 		return errTokenMissing
 	}
 	if snap.sys.ServerAddress == "" {
+		s.mu.Unlock()
 		return errors.New("请先在系统配置中填写服务端地址")
 	}
 	if s.agent != nil {
 		s.agent.Stop()
 		s.agent = nil
 	}
+	app := s.app
+	s.mu.Unlock()
+
 	cfg := &agent.Config{}
 	cfg.Server.Address = snap.sys.ServerAddress
 	cfg.Auth.Username = snap.username
@@ -102,11 +159,34 @@ func (s *AgentService) Start(end ControlledEnd) error {
 	if err != nil {
 		return err
 	}
-	if s.app != nil {
-		a.SetLogger(slog.New(slog.NewTextHandler(&eventWriter{app: s.app, tag: "Agent[" + name + "]"}, nil)))
+	if app != nil {
+		a.SetLogger(slog.New(slog.NewTextHandler(&eventWriter{app: app, tag: "Agent[" + name + "]"}, nil)))
 	}
 	a.Start()
+	// Verify the agent actually registered on the server before reporting
+	// success. Otherwise the GUI would say "已启动" while the server's client
+	// list stays empty (e.g. invalid token or unreachable server). Do not hold
+	// s.mu while waiting so Status() polling stays responsive.
+	if err := a.WaitConnected(8 * time.Second); err != nil {
+		a.Stop()
+		return fmt.Errorf("被控端连接服务端失败: %w", err)
+	}
+	s.mu.Lock()
+	if s.gen != gen || (epoch != 0 && s.sys.sessionEpoch() != epoch) {
+		s.mu.Unlock()
+		a.Stop()
+		return errors.New("登录会话已变化，放弃本次自动上线")
+	}
+	if s.agent != nil {
+		s.agent.Stop()
+	}
 	s.agent = a
+	s.gen++
+	clientID := a.ClientID()
+	s.mu.Unlock()
+	if epoch != 0 {
+		s.emit(fmt.Sprintf("[Agent] 登录成功，已自动上线（ClientID #%d）", clientID))
+	}
 	return nil
 }
 
@@ -114,6 +194,7 @@ func (s *AgentService) Start(end ControlledEnd) error {
 func (s *AgentService) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.gen++
 	if s.agent != nil {
 		s.agent.Stop()
 		s.agent = nil

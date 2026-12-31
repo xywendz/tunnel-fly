@@ -9,7 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"tunnel-client/pkg/visitor"
+	"tunnel-client/internal/visitor"
 )
 
 func main() {

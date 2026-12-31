@@ -1,4 +1,6 @@
-pkg/
+# Only ignore Go module caches accidentally created under pkg/, never internal/ sources
+pkg/mod/
+pkg/sumdb/
 bin/
 dist/
 *.exe

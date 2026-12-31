@@ -30,9 +30,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"golang.zx2c4.com/wireguard/tun"
 
-	"tunnel-client/pkg/agent"
-	"tunnel-client/pkg/protocol"
-	"tunnel-client/pkg/visitor"
+	"tunnel-client/internal/agent"
+	"tunnel-client/internal/protocol"
+	"tunnel-client/internal/visitor"
 	"tunnel-server/server"
 )
 
@@ -220,20 +220,14 @@ func TestEndToEndPublicPortAndHostProxy(t *testing.T) {
 	}))
 	adminToken := login["access_token"].(string)
 
-	users := apiCall(t, root, "GET", base+"/api/v1/users", adminToken, nil)
-	userList := users["data"].([]any)
-	adminID := int64(userList[0].(map[string]any)["id"].(float64))
-
-	tokResp := dataMap(t, apiCall(t, root, "POST", base+"/api/v1/tokens", adminToken, map[string]any{
-		"name": "test-token", "grant_user_ids": []int64{adminID},
-	}))
-	rawToken := tokResp["token"].(string)
-	tokenID := int64(tokResp["id"].(float64))
+	// The Agent chooses its own pairing token and reports it on login; no
+	// admin-issued token is needed.
+	rawToken := "tkn_e2e_agent_self_reported"
 
 	targetIP, targetPort := makeTargetServer(t)
 	agentCfg := &agent.Config{}
 	agentCfg.Server.Address = base
-	agentCfg.Server.CAFile = certFile
+	agentCfg.Server.CACert = certFile
 	agentCfg.Auth.Username = "admin"
 	agentCfg.Auth.Password = "test-password-123"
 	agentCfg.Auth.Token = rawToken
@@ -254,23 +248,15 @@ func TestEndToEndPublicPortAndHostProxy(t *testing.T) {
 	waitFor(t, 10*time.Second, func() bool { return a.ClientID() != 0 })
 	clientID := a.ClientID()
 
-	// Wait for routes to be registered, then grant the token access to the route.
-	var routeID uint32
+	// Wait for routes to be registered; the visitor inherits all routes
+	// declared by the bound controlled end without any token route ACL.
 	waitFor(t, 10*time.Second, func() bool {
 		resp := apiCall(t, root, "GET",
 			fmt.Sprintf("%s/api/v1/clients/%d/routes", base, clientID), adminToken, nil)
 		if resp["code"] != float64(0) || resp["data"] == nil {
 			return false
 		}
-		routes := resp["data"].([]any)
-		if len(routes) == 0 {
-			return false
-		}
-		routeID = uint32(routes[0].(map[string]any)["id"].(float64))
-		return true
-	})
-	apiCall(t, root, "PUT", fmt.Sprintf("%s/api/v1/tokens/%d/routes", base, tokenID), adminToken, map[string]any{
-		"rules": []map[string]any{{"client_route_id": routeID, "port_policy": "all"}},
+		return len(resp["data"].([]any)) > 0
 	})
 
 	// Mode A: public port transparent forwarding.
@@ -282,7 +268,7 @@ func TestEndToEndPublicPortAndHostProxy(t *testing.T) {
 	// Mode C: visitor local listener using ROUTE_MODE StreamHeader.
 	visitorCfg := &visitor.Config{}
 	visitorCfg.Server.Address = base
-	visitorCfg.Server.CAFile = certFile
+	t.Setenv("TUNNEL_CA_FILE", certFile)
 	visitorCfg.Auth.Username = "admin"
 	visitorCfg.Auth.Password = "test-password-123"
 	visitorCfg.Auth.Token = rawToken
@@ -298,6 +284,7 @@ func TestEndToEndPublicPortAndHostProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer vLocal.Stop()
+	waitFor(t, 5*time.Second, func() bool { return len(vLocal.Routes()) > 0 })
 	addrs := vLocal.LocalAddrs()
 	if len(addrs) != 1 {
 		t.Fatalf("expected 1 local listener, got %v", addrs)
@@ -308,10 +295,9 @@ func TestEndToEndPublicPortAndHostProxy(t *testing.T) {
 	}
 
 	// Mode D: host proxy via gVisor netstack with synthetic TCP packets.
-	rm := visitor.NewRouteManagerDryRun(visitorCfg.VirtualAddr())
 	fake := &fakeTUN{closed: make(chan struct{}), out: make(chan []byte, 256)}
 	visitorCfg.Mode = "host_proxy"
-	v, err := visitor.NewWithOptions(visitorCfg, fake, rm)
+	v, err := visitor.NewWithOptions(visitorCfg, fake, visitor.NoopRouteManager{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,9 +305,9 @@ func TestEndToEndPublicPortAndHostProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer v.Stop()
-	waitFor(t, 5*time.Second, func() bool { return len(v.Session().Routes) > 0 })
+	waitFor(t, 5*time.Second, func() bool { return len(v.Routes()) > 0 })
 
-	ep := v.Stack().Endpoint()
+	ep := v.StackEndpoint()
 	client := &tcpPacketClient{
 		ep: ep, out: fake.out, src: netip.MustParseAddr("198.18.0.2"), dst: netip.MustParseAddr(targetIP),
 		sport: 45678, dport: uint16(targetPort), seq: 1000,
@@ -429,4 +415,74 @@ func (c *tcpPacketClient) exchange(req []byte, timeout time.Duration) (string, e
 		}
 	}
 	return "", fmt.Errorf("no response payload, got %q", out.String())
+}
+
+// TestAgentSelfReportedTokenPairing verifies the full self-service pairing
+// model: the Agent reports its own token and appears online in the admin
+// client list; a second Agent with the same token is rejected (first-come,
+// first-served); and any authenticated user can pair to it via visitor login
+// using only that token.
+func TestAgentSelfReportedTokenPairing(t *testing.T) {
+	s, certFile, root := startServer(t)
+	base := "https://" + s.Addr()
+	login := dataMap(t, apiCall(t, root, "POST", base+"/api/v1/auth/login", "", map[string]string{
+		"username": "admin", "password": "test-password-123",
+	}))
+	adminToken := login["access_token"].(string)
+	rawToken := "tkn_gui_self_reported_1"
+
+	newAgent := func(name, token string) *agent.Agent {
+		cfg := &agent.Config{}
+		cfg.Server.Address = base
+		cfg.Server.CACert = certFile
+		cfg.Auth.Username = "admin"
+		cfg.Auth.Password = "test-password-123"
+		cfg.Auth.Token = token
+		cfg.Client.Name = name
+		a, err := agent.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	// Agent reports its own token: connected and visible in /api/v1/clients.
+	good := newAgent("gui-agent", rawToken)
+	good.Start()
+	defer good.Stop()
+	if err := good.WaitConnected(8 * time.Second); err != nil {
+		t.Fatalf("agent did not connect: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		clients := apiCall(t, root, "GET", base+"/api/v1/clients", adminToken, nil)
+		list, ok := clients["data"].([]any)
+		if !ok || len(list) != 1 {
+			return false
+		}
+		c := list[0].(map[string]any)
+		tid, ok := c["token_id"].(map[string]any)
+		return c["name"] == "gui-agent" && c["status"] == "online" && ok && tid["Valid"] == true
+	})
+
+	// Duplicate token from another client is rejected (first-come-first-served).
+	dup := newAgent("gui-agent-2", rawToken)
+	dup.Start()
+	defer dup.Stop()
+	if err := dup.WaitConnected(6 * time.Second); err == nil || !strings.Contains(err.Error(), "占用") {
+		t.Fatalf("expected duplicate token rejection, got: %v", err)
+	}
+
+	// Another authenticated user can visit the same controlled end with the token.
+	apiCall(t, root, "POST", base+"/api/v1/users", adminToken, map[string]any{
+		"username": "alice", "password": "otherpass123", "role": "user",
+	})
+	alice := dataMap(t, apiCall(t, root, "POST", base+"/api/v1/auth/login", "", map[string]string{
+		"username": "alice", "password": "otherpass123",
+	}))
+	vis := dataMap(t, apiCall(t, root, "POST", base+"/api/v1/visitor/login", alice["access_token"].(string), map[string]any{
+		"username": "alice", "password": "otherpass123", "token": rawToken,
+	}))
+	if uint32(vis["client_id"].(float64)) != good.ClientID() {
+		t.Fatalf("visitor paired to wrong client: %+v", vis)
+	}
 }

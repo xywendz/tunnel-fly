@@ -14,14 +14,13 @@ TunnelFly Web 管理控制台：独立 React + TypeScript + Vite SPA，由 nginx
 
 | 页面 | 功能 | 只读用户（`user`） | 管理角色（`admin` / `operator`） |
 |---|---|---|---|
-| 总览 Dashboard | 在线被控端/访问端数、活跃流、客户端与 Token 数量、快速入门 | 查看 | 查看 |
-| 客户端 Clients | 客户端列表、在线状态、最近上线、来源 IP、暴露服务与网段路由 | 查看 | 可强制下线、删除客户端 |
-| Token 与 ACL | Token 列表、创建/吊销、绑定客户端、授权用户、网段路由 ACL 端口策略 | 查看 | 可创建/吊销、配置授权与 ACL |
+| 总览 Dashboard | 在线被控端/访问端数、活跃流、客户端总数、快速入门 | 查看 | 查看 |
+| 客户端 Clients | 「被控端」列表（在线状态、最近上线、来源 IP、暴露服务与网段路由）；「访问端」在线会话列表（访问用户、目标被控端、Token、接入方式、来源 IP、连接时间、活跃连接） | 查看 | 可强制下线、删除被控端，或断开访问端会话 |
 | 用户管理 Users | 用户列表/搜索、编辑角色与状态（弹窗）、重置密码（弹窗，含二次确认）、新建/删除用户 | 查看 | 可全部操作 |
 | 审计日志 Audit | 连接/拒绝/流量审计记录（可调条数） | 查看 | 查看 |
 | 系统设置 Settings | 服务端设置项读写 | 查看 | 可保存设置 |
 
-服务端 `s.admin` 中间件与前端 `isAdmin()` 均将 `admin` 与 `operator` 视为管理角色；`user` 仅能调用 `s.auth` 只读接口。密码与 token 在服务端由 Argon2id / 哈希保护，token 明文仅创建时返回一次。
+服务端 `s.admin` 中间件与前端 `isAdmin()` 均将 `admin` 与 `operator` 视为管理角色；`user` 仅能调用 `s.auth` 只读接口。密码在服务端由 Argon2id 保护，配对 token 由被控端 Agent 自行设置并上报，服务端仅保存哈希。
 
 ## 二、架构设计
 
@@ -30,7 +29,7 @@ tunnel-admin/
 ├── src/
 │   ├── main.tsx / App.tsx     # 应用入口、登录态、导航、全局 toast、会话过期事件监听
 │   ├── api.ts                 # Envelope 类型、JWT 存储、fetch 封装、全部 REST API 定义
-│   ├── pages/                 # Dashboard / Clients / Tokens / Users / Audit / Settings
+│   ├── pages/                 # Dashboard / Clients（被控端 + 访问端）/ Users / Audit / Settings
 │   └── styles.css             # 全局样式
 ├── index.html / vite.config.ts / tsconfig.json
 ├── nginx.conf                 # nginx:80，/api 与 /tunnel 反代 https://tunnel-server:8443
@@ -58,4 +57,4 @@ Docker 部署（在仓库根目录）：
 docker compose up -d --build   # tunnel-admin 暴露宿主机 8080，同源反代 tunnel-server:8443
 ```
 
-首次使用请用 `tunnel-server/config.yml` 中的 `admin_user` / `admin_password` 登录，然后在「用户管理」创建 `operator` / `user` 账号，在「Token 与 ACL」创建配对 token 并绑定客户端与授权用户。
+首次使用请用 `tunnel-server/config.yml` 中的 `admin_user` / `admin_password` 登录，然后在「用户管理」创建 `operator` / `user` 账号。配对 token 由被控端 Agent 自行设置并上报服务端，管理端不再签发 token。

@@ -27,7 +27,7 @@ func main() {
 	force := flag.Bool("force", false, "regenerate even if valid certificates already exist")
 	flag.Parse()
 
-	clientCAPath := filepath.Join(*root, "tunnel-client", "pkg", "transport", "certs", "ca.crt")
+	clientCAPath := filepath.Join(*root, "tunnel-client", "internal", "transport", "certs", "ca.crt")
 	serverCertPath := filepath.Join(*root, "tunnel-server", "certs", "server.crt")
 	serverKeyPath := filepath.Join(*root, "tunnel-server", "certs", "server.key")
 	if !*force && existingCertValid(clientCAPath, serverCertPath, serverKeyPath) {
@@ -46,7 +46,7 @@ func main() {
 		rel  string
 		data []byte
 	}{
-		{"tunnel-client/pkg/transport/certs/ca.crt", caCertPEM},
+		{"tunnel-client/internal/transport/certs/ca.crt", caCertPEM},
 		{"tunnel-server/certs/ca.crt", caCertPEM},
 		{"tunnel-server/certs/server.crt", serverCertPEM},
 		{"tunnel-server/certs/server.key", serverKeyPEM},

@@ -18,7 +18,7 @@ import (
 )
 
 // Version is injected at build time via
-// -X tunnel-fly-desktop/internal/selfupdate.Version=<git describe --tags --always>.
+// -X tunnel-client/desktop/internal/selfupdate.Version=<git describe --tags --always>.
 var Version = "dev"
 
 const (

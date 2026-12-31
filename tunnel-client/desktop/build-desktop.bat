@@ -5,11 +5,11 @@ set CGO_ENABLED=0
 set GOOS=windows
 if "%GOMODCACHE%"=="" set GOMODCACHE=%USERPROFILE%\go\pkg\mod
 
-echo [1/4] Generating Wails3 bindings...
+echo [1/5] Generating Wails3 bindings...
 wails3 generate bindings
 if errorlevel 1 exit /b 1
 
-echo [2/4] Building frontend...
+echo [2/5] Building frontend...
 pushd frontend
 call npm install --no-audit --no-fund
 if errorlevel 1 exit /b 1
@@ -17,18 +17,26 @@ call npm run build
 if errorlevel 1 exit /b 1
 popd
 
-echo [3/4] Building TunnelFly.exe...
+echo [3/5] Building TunnelFly.exe...
 set "VERSION=dev"
 for /f "delims=" %%v in ('git describe --tags --always 2^>nul') do set "VERSION=%%v"
 if not exist bin mkdir bin
-go build -trimpath -ldflags="-w -s -X tunnel-fly-desktop/internal/selfupdate.Version=%VERSION%" -o bin\TunnelFly.exe .
+go build -trimpath -ldflags="-w -s -X tunnel-client/desktop/internal/selfupdate.Version=%VERSION%" -o bin\TunnelFly.exe .
 if errorlevel 1 exit /b 1
 
-echo [4/4] Building tunnel-visitor-svc.exe...
+echo [4/5] Building tunnel-visitor-svc.exe...
 pushd ..
 go build -trimpath -ldflags="-w -s" -o desktop\bin\tunnel-visitor-svc.exe .\cmd\tunnel-visitor-svc
 if errorlevel 1 exit /b 1
 popd
 
-echo Done: bin\TunnelFly.exe + bin\tunnel-visitor-svc.exe
+echo [5/5] Copying WinTUN DLL...
+if not exist "..\internal\visitor\wintun\wintun-amd64.dll" (
+  echo Missing WinTUN DLL: ..\internal\visitor\wintun\wintun-amd64.dll
+  exit /b 1
+)
+copy /Y "..\internal\visitor\wintun\wintun-amd64.dll" "bin\wintun.dll" >nul
+if errorlevel 1 exit /b 1
+
+echo Done: bin\TunnelFly.exe + bin\tunnel-visitor-svc.exe + bin\wintun.dll
 endlocal

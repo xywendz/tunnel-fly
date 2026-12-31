@@ -6,7 +6,7 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
-	"tunnel-fly-desktop/internal/selfupdate"
+	"tunnel-client/desktop/internal/selfupdate"
 )
 
 // UpdateService exposes the desktop app's version and manual update check to

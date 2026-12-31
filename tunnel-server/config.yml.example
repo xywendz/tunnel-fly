@@ -5,7 +5,7 @@
 # ---- 监听与 TLS ----
 # HTTP(S) / REST API / WSS 隧道统一监听地址
 listen: "0.0.0.0:8443"
-# TLS 证书与私钥；留空时自动在 db_path 同级的 certs/ 目录生成自签名证书
+# TLS 证书与私钥；留空或文件缺失时自动写入与客户端内嵌 CA 匹配的构建期证书
 cert_file: "/data/certs/server.crt"
 key_file: "/data/certs/server.key"
 # 对外公开的主机名/IP，用于自签名证书 SAN 与通知（Docker  compose 可设为公网域名）

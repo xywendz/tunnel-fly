@@ -84,12 +84,16 @@ jobs:
           if (-not (Test-Path tunnel-client/dist/tunnel-visitor-svc.exe)) {
             throw "Privileged visitor service binary was not built"
           }
+          if (-not (Test-Path tunnel-client/dist/wintun.dll)) {
+            throw "WinTUN DLL was not shipped"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: tunnel-client-desktop-windows-amd64
           path: |
             tunnel-client/dist/TunnelFly.exe
             tunnel-client/dist/tunnel-visitor-svc.exe
+            tunnel-client/dist/wintun.dll
           if-no-files-found: error
 
   # ---------- Tag release: one archive per binary + SHA256 checksums ----------
@@ -107,11 +111,16 @@ jobs:
         run: |
           cd artifacts
           : > checksums.txt
-          # Desktop GUI and its privileged service ship together: the installer
-          # expects tunnel-visitor-svc.exe next to TunnelFly.exe.
+          # Desktop GUI, its privileged service and WinTUN DLL ship together:
+          # the installer expects tunnel-visitor-svc.exe next to TunnelFly.exe,
+          # and wintun.dll next to the service executable.
           if [ -f TunnelFly.exe ]; then
             if [ -f tunnel-visitor-svc.exe ]; then
-              zip -j TunnelFly.zip TunnelFly.exe tunnel-visitor-svc.exe
+              if [ -f wintun.dll ]; then
+                zip -j TunnelFly.zip TunnelFly.exe tunnel-visitor-svc.exe wintun.dll
+              else
+                zip -j TunnelFly.zip TunnelFly.exe tunnel-visitor-svc.exe
+              fi
               rm -f TunnelFly.exe tunnel-visitor-svc.exe
             else
               zip -j TunnelFly.zip TunnelFly.exe
@@ -123,7 +132,15 @@ jobs:
             [ "$f" = "checksums.txt" ] && continue
             case "$f" in
               *.exe)
-                zip -j "${f%.exe}.zip" "$f"
+                if [ "$f" = "tunnel-visitor-svc-windows-amd64.exe" ] && [ -f wintun.dll ]; then
+                  zip -j "${f%.exe}.zip" "$f" wintun.dll
+                else
+                  zip -j "${f%.exe}.zip" "$f"
+                fi
+                rm -f "$f"
+                ;;
+              *.dll)
+                # wintun.dll is bundled in the Windows service zip above.
                 rm -f "$f"
                 ;;
               *)

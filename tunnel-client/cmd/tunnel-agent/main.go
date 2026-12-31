@@ -8,7 +8,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"tunnel-client/pkg/agent"
+	"tunnel-client/internal/agent"
 )
 
 func main() {

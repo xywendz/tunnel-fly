@@ -1,4 +1,4 @@
-module tunnel-fly-desktop
+module tunnel-client/desktop
 
 go 1.26.0
 

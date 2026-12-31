@@ -303,6 +303,49 @@ func (s *Store) TokenByID(id int64) (*Token, error) {
 	return t, nil
 }
 
+// RegisterAgentToken registers a pairing token self-reported by an Agent and
+// binds it to the given client. Tokens are first-come-first-served: an existing
+// token bound to a different client is rejected so the later Agent must pick a
+// different token. Any authenticated user can later use this token to reach the
+// bound controlled end.
+func (s *Store) RegisterAgentToken(hash string, clientID uint32, userID int64) (*Token, error) {
+	t, err := s.TokenByHash(hash)
+	if err != nil {
+		t = &Token{
+			Name:        "agent-token",
+			SecretHash:  hash,
+			ClientID:    sql.NullInt64{Int64: int64(clientID), Valid: true},
+			OwnerUserID: userID,
+			Status:      "active",
+			CreatedAt:   time.Now().UTC(),
+		}
+		if err := s.CreateToken(t, []int64{userID}); err != nil {
+			return nil, err
+		}
+		return t, nil
+	}
+	if t.Status != "active" {
+		return nil, errors.New("token revoked")
+	}
+	if t.ExpiresAt.Valid && t.ExpiresAt.Time.Before(time.Now().UTC()) {
+		return nil, errors.New("token expired")
+	}
+	if t.ClientID.Valid && int64(t.ClientID.Int64) != int64(clientID) {
+		return nil, errors.New("token already bound to another client")
+	}
+	if !t.ClientID.Valid {
+		if _, err := s.db.Exec(`UPDATE tokens SET client_id=? WHERE id=?`, clientID, t.ID); err != nil {
+			return nil, err
+		}
+		t.ClientID = sql.NullInt64{Int64: int64(clientID), Valid: true}
+	}
+	_, _ = s.db.Exec(`INSERT OR IGNORE INTO token_grants(token_id,user_id) VALUES(?,?)`, t.ID, userID)
+	return t, nil
+}
+
+// ValidToken checks that a token registered by an Agent is active and bound to
+// the requested client. Any logged-in user holding the token is authorized;
+// there is no admin pre-grant step.
 func (s *Store) ValidToken(hash string, clientID uint32, userID int64) (*Token, error) {
 	t, err := s.TokenByHash(hash)
 	if err != nil {
@@ -314,17 +357,14 @@ func (s *Store) ValidToken(hash string, clientID uint32, userID int64) (*Token, 
 	if t.ExpiresAt.Valid && t.ExpiresAt.Time.Before(time.Now().UTC()) {
 		return nil, errors.New("token expired")
 	}
-	if t.ClientID.Valid && int64(clientID) != t.ClientID.Int64 {
-		return nil, errors.New("token bound to another client")
-	}
-	ok := false
-	if err := s.db.QueryRow(`SELECT 1 FROM token_grants WHERE token_id=? AND user_id=?`, t.ID, userID).Scan(&ok); err != nil {
-		return nil, errors.New("user not granted for token")
+	if !t.ClientID.Valid || int64(clientID) != t.ClientID.Int64 {
+		return nil, errors.New("token not bound to this client")
 	}
 	return t, nil
 }
 
-// ValidTokenForVisitor validates a token for visitor login without requiring a client_id match.
+// ValidTokenForVisitor validates a self-reported token for visitor pairing
+// without restricting which authenticated user may use it.
 func (s *Store) ValidTokenForVisitor(hash string, userID int64) (*Token, error) {
 	t, err := s.TokenByHash(hash)
 	if err != nil {
@@ -333,9 +373,8 @@ func (s *Store) ValidTokenForVisitor(hash string, userID int64) (*Token, error) 
 	if t.Status != "active" || (t.ExpiresAt.Valid && t.ExpiresAt.Time.Before(time.Now().UTC())) {
 		return nil, errors.New("token inactive or expired")
 	}
-	var ok bool
-	if err := s.db.QueryRow(`SELECT 1 FROM token_grants WHERE token_id=? AND user_id=?`, t.ID, userID).Scan(&ok); err != nil {
-		return nil, errors.New("user not granted for token")
+	if !t.ClientID.Valid {
+		return nil, errors.New("token not bound to an online client")
 	}
 	return t, nil
 }

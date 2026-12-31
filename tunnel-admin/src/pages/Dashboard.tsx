@@ -1,15 +1,14 @@
 import { useEffect, useState } from 'react'
-import { api, type Client, type Overview, type Token } from '../api'
+import { api, type Client, type Overview } from '../api'
 import type { PageProps } from '../App'
 
 export default function Dashboard({ notify }: PageProps) {
   const [stats, setStats] = useState<Overview | null>(null)
   const [clients, setClients] = useState<Client[]>([])
-  const [tokens, setTokens] = useState<Token[]>([])
 
   useEffect(() => {
-    Promise.all([api.overview(), api.clients(), api.tokens()])
-      .then(([s, c, t]) => { setStats(s); setClients(c || []); setTokens(t || []) })
+    Promise.all([api.overview(), api.clients()])
+      .then(([s, c]) => { setStats(s); setClients(c || []) })
       .catch((e) => notify((e as Error).message, true))
   }, [notify])
 
@@ -31,8 +30,8 @@ export default function Dashboard({ notify }: PageProps) {
           <div className="stat">{stats?.active_streams ?? '—'}</div>
         </div>
         <div className="card">
-          <div className="stat-label">客户端 / Token</div>
-          <div className="stat">{clients.length} / {tokens.length}</div>
+          <div className="stat-label">客户端总数</div>
+          <div className="stat">{clients.length}</div>
         </div>
       </div>
 
@@ -42,10 +41,10 @@ export default function Dashboard({ notify }: PageProps) {
           <span className="muted">服务端中心路由 · 本期不支持 FTP，文件传输请用 SFTP</span>
         </div>
         <ol style={{ margin: 0, paddingLeft: 20, color: '#334155' }}>
-          <li>在「用户管理」创建被控端登录账号；在「Token 与 ACL」创建配对 token，并绑定目标客户端与授权用户。</li>
-          <li>被控端 Agent 使用账号 + token 连接服务端，注册暴露服务与内网网段。</li>
-          <li>访问端 Visitor 使用账号 + token 连接服务端；可直接用浏览器/SSH 访问被控端网段 IP，或配置本地监听端口。</li>
-          <li>网段 ACL 为「Agent 声明网段 ∩ token 授权网段」，服务端与被控端双重校验；可在「审计日志」查看连接记录。</li>
+          <li>在「用户管理」创建登录账号；客户端通过用户名和密码登录服务端即可使用服务，无需管理端签发 token。</li>
+          <li>被控端 Agent 自行设置配对 token（可手填或一键生成）并上报服务端，同时注册内网网段；上线后可在「客户端」页查看。</li>
+          <li>访问端 Visitor 使用任意已登录账号并输入同一个配对 token，即可连接到对应被控端；可用浏览器/SSH 访问其网段 IP，或配置本地监听端口。</li>
+          <li>配对 token 先到先得，同一个 token 只能绑定一个被控端；可在「审计日志」查看连接记录。</li>
         </ol>
       </div>
 

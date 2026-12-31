@@ -34,4 +34,13 @@ build linux loong64 cmd/tunnel-visitor  tunnel-visitor-linux-loong64
 build windows amd64 cmd/tunnel-agent     tunnel-agent-windows-amd64.exe
 build windows amd64 cmd/tunnel-visitor-svc tunnel-visitor-svc-windows-amd64.exe
 
+# WinTUN's DLL is loaded from the service executable's directory (or System32),
+# so it must be shipped side-by-side with tunnel-visitor-svc*.exe.
+if [ -f internal/visitor/wintun/wintun-amd64.dll ]; then
+  cp -f internal/visitor/wintun/wintun-amd64.dll dist/wintun.dll
+else
+  echo "ERROR: missing internal/visitor/wintun/wintun-amd64.dll" >&2
+  exit 1
+fi
+
 echo "==> CLI binaries built in dist/ (version $VERSION)"

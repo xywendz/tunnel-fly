@@ -8,7 +8,7 @@ export GOWORK=off
 export CGO_ENABLED=0
 
 echo "[1/7] gofmt (informational)"
-gofmt -l ./cmd ./pkg ./desktop/*.go || true
+gofmt -l ./cmd ./internal ./desktop/*.go || true
 
 echo "==> Generating build-time TLS certificate"
 go run ./build/gencert
@@ -34,7 +34,7 @@ bash ./build/cli.sh
 
 echo "[7/7] Windows desktop GUI cross-build"
 probe="$(mktemp -d)/TunnelFly.exe"
-(cd desktop && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H windowsgui -X tunnel-fly-desktop/internal/selfupdate.Version=dev" -o "$probe" .)
+(cd desktop && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H windowsgui -X tunnel-client/desktop/internal/selfupdate.Version=dev" -o "$probe" .)
 rm -rf "$(dirname "$probe")"
 
 echo "All checks passed (CLI + Wails3 desktop)"
