@@ -15,6 +15,10 @@ tun:
 limits:
   max_streams: 256
   new_streams_per_sec: 50
+p2p:
+  enabled: true                  # 文件传输优先尝试 P2P 直连
+  connect_timeout: "3s"          # 单次直连尝试总预算
+  failure_cooldown: "60s"        # 直连失败后冷却期内直接走服务器中转
 logging:
   level: info
   file: "/var/log/tunnel-fly/visitor.log"

@@ -43,6 +43,15 @@ type AgentSession struct {
 	Routes          map[uint32]*store.Route
 	PublicListeners map[int]net.Listener
 	ActiveStreams   atomic.Int64
+
+	// P2P endpoint registration and control-stream access for signaling.
+	ctrlMu        sync.Mutex
+	ctrl          *controlConn
+	p2pMu         sync.Mutex
+	p2pCertFP     string
+	p2pVersion    int
+	p2pEndpoints  []string
+	p2pAckWaiters map[string]chan protocol.Message
 }
 
 // controlConn serializes length-prefixed JSON control writes from the
@@ -107,6 +116,8 @@ type Server struct {
 	mu           sync.RWMutex
 	agents       map[uint32]*AgentSession
 	visitors     map[string]*VisitorSession
+	p2pMu        sync.Mutex
+	p2pSessions  map[string]*p2pSession
 	httpSrv      *http.Server
 	listener     net.Listener
 	listenerAddr string
@@ -163,15 +174,16 @@ func New(cfg Config) (*Server, error) {
 		secret = cfg.JWTSecret
 	}
 	s := &Server{
-		cfg:       cfg,
-		st:        st,
-		acl:       acl.New(st),
-		allocator: NewPortAllocator(cfg.PortStart, cfg.PortEnd),
-		pepper:    pepper,
-		jwtSecret: secret,
-		logger:    slog.Default(),
-		agents:    make(map[uint32]*AgentSession),
-		visitors:  make(map[string]*VisitorSession),
+		cfg:         cfg,
+		st:          st,
+		acl:         acl.New(st),
+		allocator:   NewPortAllocator(cfg.PortStart, cfg.PortEnd),
+		pepper:      pepper,
+		jwtSecret:   secret,
+		logger:      slog.Default(),
+		agents:      make(map[uint32]*AgentSession),
+		visitors:    make(map[string]*VisitorSession),
+		p2pSessions: make(map[string]*p2pSession),
 	}
 	if err := s.bootstrapAdmin(); err != nil {
 		_ = st.Close()
@@ -528,6 +540,7 @@ func (s *Server) handleAgentWSS(w http.ResponseWriter, r *http.Request) {
 		Services:        make(map[uint32]*store.Service),
 		Routes:          make(map[uint32]*store.Route),
 		PublicListeners: make(map[int]net.Listener),
+		p2pAckWaiters:   make(map[string]chan protocol.Message),
 	}
 	s.mu.Lock()
 	if old, ok := s.agents[c.ClientID]; ok {
@@ -544,7 +557,11 @@ func (s *Server) handleAgentWSS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cc := &controlConn{Conn: ctrl}
-	defer cc.Close()
+	as.setControl(cc)
+	defer func() {
+		as.setControl(nil)
+		_ = cc.Close()
+	}()
 	hb := s.cfg.HeartbeatInterval
 	_ = cc.writeMessage(protocol.Message{
 		Type: "HELLO_ACK", ClientID: c.ClientID, ServerVersion: "0.2.0",
@@ -586,6 +603,10 @@ func (s *Server) handleAgentWSS(w http.ResponseWriter, r *http.Request) {
 			s.handleRouteRegister(as, cc, msg)
 		case "STREAM_REPORT":
 			s.logger.Debug("stream report", "request_id", msg.RequestID, "in", msg.BytesIn, "out", msg.BytesOut)
+		case "P2P_REGISTER":
+			s.handleP2PRegister(as, msg)
+		case "P2P_PREPARE_ACK":
+			as.deliverP2PAck(msg)
 		default:
 			_ = cc.writeMessage(protocol.Message{Type: "ERROR", Code: protocol.ErrInternal, Message: "unknown control message: " + msg.Type})
 		}
@@ -1026,6 +1047,10 @@ func (s *Server) visitorControlLoop(vs *VisitorSession, ctrl net.Conn, hb time.D
 		case "PONG":
 		case "ERROR":
 			s.logger.Warn("visitor control error", "code", msg.Code, "message", msg.Message)
+		case "P2P_REQUEST":
+			go s.handleP2PRequest(vs, msg)
+		case "P2P_RESULT":
+			s.handleP2PResult(vs, msg)
 		}
 	}
 }
@@ -1038,7 +1063,7 @@ func (s *Server) handleVisitorStream(vs *VisitorSession, stream net.Conn) {
 	}
 	visitorSrc, _ := netip.ParseAddrPort(vs.RemoteIP + ":0")
 	fileTransfer := h.IsFileTransfer()
-	if fileTransfer && (h.Protocol != protocol.ProtoFileTransfer || h.IsRouteMode()) {
+	if fileTransfer && (h.Protocol != protocol.ProtoFileTransfer || h.IsRouteMode() || h.IsP2P()) {
 		_ = protocol.WriteAck(stream, protocol.ErrProtoMismatch)
 		return
 	}

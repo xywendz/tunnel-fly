@@ -69,6 +69,7 @@ Agent 配置模板见 `agent.yaml.example`，Visitor 配置模板见 `visitor.ya
 ```bash
 # Linux/麒麟被控端
 cp agent.yaml.example agent.yaml   # 填写 server.address、client.token（必填，未配置启动报错），以及 routes（可访问网段）；host_id 自动生成
+# 或由二进制直接输出配置样例：tunnel-agent sample-config > agent.yaml（-o 文件路径写入文件，已存在需加 -force 覆盖）
 CGO_ENABLED=0 go build -o bin/tunnel-agent ./cmd/tunnel-agent
 sudo ./bin/tunnel-agent -config agent.yaml
 

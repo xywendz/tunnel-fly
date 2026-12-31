@@ -38,6 +38,9 @@ type FileTransferResult struct {
 	SHA256    string
 	SavedPath string
 	Duration  time.Duration
+	// Transport is "p2p" when the file went over the direct connection, or
+	// "relay" when it went through the server yamux tunnel (including fallback).
+	Transport string
 }
 
 // FileTransferError is returned when the agent rejects a file or reports a
@@ -73,8 +76,8 @@ func (e *Engine) SendFilePath(ctx context.Context, filePath string, onProgress f
 }
 
 // SendFile streams exactly size bytes from src to the paired controlled end.
-// The agent saves the file under a non-conflicting name in its receive
-// directory and returns the committed path and SHA-256.
+// It first tries a direct P2P connection; if establishing P2P fails before any
+// file bytes are sent, it transparently falls back to the server relay.
 func (e *Engine) SendFile(ctx context.Context, src io.Reader, fileName string, size int64, onProgress func(FileTransferProgress)) (*FileTransferResult, error) {
 	if src == nil {
 		return nil, errors.New("待传输文件为空")
@@ -91,43 +94,122 @@ func (e *Engine) SendFile(ctx context.Context, src io.Reader, fileName string, s
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	started := time.Now()
+	transferID := fmt.Sprintf("%016x", protocol.NewRequestID())
+
+	var p2pSessionID string
+	var fallbackReason string
+	if e.p2pEligible(time.Now()) {
+		stream, sid, err := e.openP2PFileTransferStream(ctx)
+		p2pSessionID = sid
+		if err == nil {
+			stopCancel := context.AfterFunc(ctx, func() { _ = stream.Close() })
+			res, bytesRead, sendErr := e.sendFileOnStream(ctx, stream, transferID, src, fileName, size, onProgress, started)
+			stopCancel()
+			_ = stream.Close()
+			if sendErr == nil {
+				e.markP2PSuccess()
+				res.Transport = "p2p"
+				e.reportP2PResult(p2pSessionID, "p2p", 0, res.BytesSent, res.Duration, "")
+				return res, nil
+			}
+			if ctx.Err() != nil {
+				e.reportP2PResult(p2pSessionID, "p2p", protocol.ErrFileCancelled, bytesRead, time.Since(started), "cancelled")
+				return nil, ctx.Err()
+			}
+			var fte *FileTransferError
+			if errors.As(sendErr, &fte) {
+				// Business rejection from the agent: relay would reject identically.
+				e.reportP2PResult(p2pSessionID, "p2p", fte.Code, bytesRead, time.Since(started), fte.Message)
+				return nil, sendErr
+			}
+			e.markP2PFailure(time.Now())
+			if bytesRead > 0 {
+				// File bytes already left the source: do not auto-retry.
+				e.reportP2PResult(p2pSessionID, "p2p", protocol.ErrFileIO, bytesRead, time.Since(started), sendErr.Error())
+				return nil, sendErr
+			}
+			e.logger.Warn("P2P 直连传输中断（尚未发送文件数据），降级为服务器中转",
+				"p2p_session_id", p2pSessionID, "err", sendErr)
+			fallbackReason = "p2p failed before data: " + sendErr.Error()
+		} else {
+			if ctx.Err() != nil {
+				e.reportP2PResult(p2pSessionID, "p2p", protocol.ErrFileCancelled, 0, time.Since(started), "cancelled")
+				return nil, ctx.Err()
+			}
+			var fte *FileTransferError
+			if errors.As(err, &fte) {
+				e.reportP2PResult(p2pSessionID, "p2p", fte.Code, 0, time.Since(started), fte.Message)
+				return nil, err
+			}
+			e.markP2PFailure(time.Now())
+			e.logger.Warn("P2P 直连建立失败，降级为服务器中转",
+				"p2p_session_id", p2pSessionID, "err", err)
+			fallbackReason = "p2p establish failed: " + err.Error()
+		}
+	}
+
 	stream, err := e.openFileTransferStream(ctx)
 	if err != nil {
+		e.reportP2PResult(p2pSessionID, "relay", errorCodeForReport(err), 0, time.Since(started), err.Error())
 		return nil, err
 	}
-	defer stream.Close()
-	// Cancelling the context closes the stream, which unblocks any in-flight
-	// read/write and lets the agent discard its partial temp file.
 	stopCancel := context.AfterFunc(ctx, func() { _ = stream.Close() })
-	defer stopCancel()
+	res, _, sendErr := e.sendFileOnStream(ctx, stream, transferID, src, fileName, size, onProgress, started)
+	stopCancel()
+	_ = stream.Close()
+	if sendErr != nil {
+		e.reportP2PResult(p2pSessionID, "relay", errorCodeForReport(sendErr), 0, time.Since(started), sendErr.Error())
+		return nil, sendErr
+	}
+	res.Transport = "relay"
+	e.reportP2PResult(p2pSessionID, "relay", 0, res.BytesSent, res.Duration, fallbackReason)
+	return res, nil
+}
 
-	transferID := fmt.Sprintf("%016x", protocol.NewRequestID())
-	started := time.Now()
+func errorCodeForReport(err error) uint32 {
+	var fe *FileTransferError
+	if errors.As(err, &fe) {
+		return fe.Code
+	}
+	if errors.Is(err, context.Canceled) {
+		return protocol.ErrFileCancelled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return protocol.ErrFileCancelled
+	}
+	return protocol.ErrInternal
+}
+
+// sendFileOnStream performs the FILE_OFFER / data / FILE_COMPLETE / FILE_RESULT
+// exchange on an established file-transfer stream. It returns the number of
+// bytes consumed from src so callers can decide whether a fallback retry is safe.
+func (e *Engine) sendFileOnStream(ctx context.Context, stream net.Conn, transferID string, src io.Reader, fileName string, size int64, onProgress func(FileTransferProgress), started time.Time) (*FileTransferResult, int64, error) {
 	if err := writeFileControl(stream, protocol.Message{
 		Type: "FILE_OFFER", TransferID: transferID, FileName: fileName, FileSize: size,
 	}); err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
-		return nil, fmt.Errorf("发送文件传输请求失败: %w", err)
+		return nil, 0, fmt.Errorf("发送文件传输请求失败: %w", err)
 	}
 	_ = stream.SetReadDeadline(time.Now().Add(fileTransferIdleTimeout))
 	resp, err := protocol.ReadMessage(stream)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
-		return nil, fmt.Errorf("读取被控端响应失败: %w", err)
+		return nil, 0, fmt.Errorf("读取被控端响应失败: %w", err)
 	}
 	switch resp.Type {
 	case "FILE_ACCEPT":
 		if resp.TransferID != "" && resp.TransferID != transferID {
-			return nil, errors.New("被控端响应与当前传输不匹配")
+			return nil, 0, errors.New("被控端响应与当前传输不匹配")
 		}
 	case "FILE_REJECT", "ERROR":
-		return nil, &FileTransferError{Code: resp.Code, Message: resp.Message}
+		return nil, 0, &FileTransferError{Code: resp.Code, Message: resp.Message}
 	default:
-		return nil, fmt.Errorf("被控端返回了意外的响应: %s", resp.Type)
+		return nil, 0, fmt.Errorf("被控端返回了意外的响应: %s", resp.Type)
 	}
 
 	hasher := sha256.New()
@@ -148,49 +230,50 @@ func (e *Engine) SendFile(ctx context.Context, src io.Reader, fileName string, s
 		onProgress(FileTransferProgress{FileName: fileName, FileSize: size, BytesSent: n})
 	}
 	report(0, true)
+	counter := &countingReader{r: src}
 	writer := &fileSenderWriter{
 		ctx: ctx, conn: stream, hasher: hasher, onBytes: func(n int64) { report(n, false) },
 	}
 	buf := make([]byte, fileSendChunkSize)
-	written, err := io.CopyBuffer(writer, io.LimitReader(src, size), buf)
+	written, err := io.CopyBuffer(writer, io.LimitReader(counter, size), buf)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, counter.n, ctx.Err()
 		}
-		return nil, fmt.Errorf("发送文件数据失败: %w", err)
+		return nil, counter.n, fmt.Errorf("发送文件数据失败: %w", err)
 	}
 	if written != size {
-		return nil, fmt.Errorf("源文件读取不完整：期望 %d 字节，实际 %d 字节", size, written)
+		return nil, counter.n, fmt.Errorf("源文件读取不完整：期望 %d 字节，实际 %d 字节", size, written)
 	}
 	report(size, true)
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, counter.n, err
 	}
 	sum := hex.EncodeToString(hasher.Sum(nil))
 	if err := writeFileControl(stream, protocol.Message{
 		Type: "FILE_COMPLETE", TransferID: transferID, SHA256: sum,
 	}); err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, counter.n, ctx.Err()
 		}
-		return nil, fmt.Errorf("发送文件完成帧失败: %w", err)
+		return nil, counter.n, fmt.Errorf("发送文件完成帧失败: %w", err)
 	}
 	_ = stream.SetReadDeadline(time.Now().Add(fileTransferIdleTimeout))
 	result, err := protocol.ReadMessage(stream)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, counter.n, ctx.Err()
 		}
-		return nil, fmt.Errorf("等待被控端确认失败: %w", err)
+		return nil, counter.n, fmt.Errorf("等待被控端确认失败: %w", err)
 	}
 	if result.Type != "FILE_RESULT" || (result.TransferID != "" && result.TransferID != transferID) {
-		return nil, fmt.Errorf("被控端返回了意外的结果帧: %s", result.Type)
+		return nil, counter.n, fmt.Errorf("被控端返回了意外的结果帧: %s", result.Type)
 	}
 	if result.Code != 0 {
-		return nil, &FileTransferError{Code: result.Code, Message: result.Message}
+		return nil, counter.n, &FileTransferError{Code: result.Code, Message: result.Message}
 	}
 	if result.SavedPath == "" || result.FileSize != size || !strings.EqualFold(result.SHA256, sum) {
-		return nil, errors.New("被控端返回的文件校验信息不一致")
+		return nil, counter.n, errors.New("被控端返回的文件校验信息不一致")
 	}
 	return &FileTransferResult{
 		FileName:  fileName,
@@ -199,7 +282,18 @@ func (e *Engine) SendFile(ctx context.Context, src io.Reader, fileName string, s
 		SHA256:    sum,
 		SavedPath: result.SavedPath,
 		Duration:  time.Since(started),
-	}, nil
+	}, counter.n, nil
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 func writeFileControl(conn net.Conn, msg protocol.Message) error {

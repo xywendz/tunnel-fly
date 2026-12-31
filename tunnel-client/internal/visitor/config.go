@@ -53,8 +53,30 @@ type Config struct {
 		Level string `yaml:"level"`
 		File  string `yaml:"file"`
 	} `yaml:"logging"`
+	// P2P controls direct visitor -> agent file transfer with automatic relay fallback.
+	P2P P2PConfig `yaml:"p2p"`
 
 	HeartbeatInterval time.Duration `yaml:"-"`
+}
+
+// P2PConfig configures direct file-transfer attempts from the visitor.
+type P2PConfig struct {
+	Enabled         *bool         `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	ConnectTimeout  time.Duration `json:"connect_timeout,omitempty" yaml:"connect_timeout,omitempty"`
+	FailureCooldown time.Duration `json:"failure_cooldown,omitempty" yaml:"failure_cooldown,omitempty"`
+}
+
+// IsEnabled reports whether P2P direct attempts are enabled.
+func (c *P2PConfig) IsEnabled() bool { return c.Enabled == nil || *c.Enabled }
+
+func (c *P2PConfig) normalize() error {
+	if c.ConnectTimeout <= 0 {
+		c.ConnectTimeout = 3 * time.Second
+	}
+	if c.FailureCooldown <= 0 {
+		c.FailureCooldown = 60 * time.Second
+	}
+	return nil
 }
 
 func (c *Config) normalize() error {
@@ -102,6 +124,9 @@ func (c *Config) normalize() error {
 	}
 	if c.HeartbeatInterval <= 0 {
 		c.HeartbeatInterval = 15 * time.Second
+	}
+	if err := c.P2P.normalize(); err != nil {
+		return err
 	}
 	return nil
 }

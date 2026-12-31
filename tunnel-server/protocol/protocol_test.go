@@ -137,3 +137,50 @@ func TestHostIDAndAgentToken(t *testing.T) {
 		t.Fatalf("unexpected generated token: %q", tok)
 	}
 }
+
+func TestP2PProtocolExtensions(t *testing.T) {
+	h := StreamHeader{
+		Protocol:  ProtoFileTransfer,
+		Flags:     FlagFileTransfer | FlagP2P,
+		RequestID: 99,
+		ClientID:  3,
+	}
+	if !h.IsFileTransfer() || !h.IsP2P() || h.IsRouteMode() {
+		t.Fatalf("p2p header flags mismatch: %+v", h)
+	}
+	buf, err := h.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeHeader(buf[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.IsP2P() || got.Flags != FlagFileTransfer|FlagP2P {
+		t.Fatalf("p2p flag not preserved: %+v", got)
+	}
+	want := Message{
+		Type: "P2P_RESPONSE", RequestID: 7, P2PVersion: P2PProtocolVersion,
+		P2PEndpoints: []string{"192.168.1.2:5000"}, P2PCertFP: "abcd",
+		P2PSessionID: "sid", P2PTicket: "tkt", P2PPurpose: P2PPurposeFileTransfer,
+		P2PExpiresAtMs: 1234, P2PTransport: "p2p", P2PReason: "ok",
+	}
+	var b bytes.Buffer
+	if err := WriteMessage(&b, want); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := ReadMessage(&b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.P2PVersion != want.P2PVersion || len(msg.P2PEndpoints) != 1 || msg.P2PCertFP != want.P2PCertFP ||
+		msg.P2PSessionID != want.P2PSessionID || msg.P2PTicket != want.P2PTicket ||
+		msg.P2PExpiresAtMs != want.P2PExpiresAtMs || msg.P2PTransport != want.P2PTransport {
+		t.Fatalf("p2p message mismatch: %+v", msg)
+	}
+	for _, code := range []uint32{ErrP2PUnavailable, ErrP2PHandshake, ErrP2PExpired} {
+		if ErrorMessage(code) == "internal error" {
+			t.Fatalf("p2p error code %d not mapped", code)
+		}
+	}
+}

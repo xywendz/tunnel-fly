@@ -1033,6 +1033,9 @@ func TestVisitorToAgentFileTransfer(t *testing.T) {
 	if res.FileName != "report 2026.bin" || res.FileSize != int64(len(data)) || res.SHA256 != wantHex {
 		t.Fatalf("unexpected result: %+v", res)
 	}
+	if res.Transport != "p2p" {
+		t.Fatalf("expected direct P2P transport for first transfer, got %q", res.Transport)
+	}
 	wantPath := filepath.Join(recvDir, "report 2026.bin")
 	if res.SavedPath != wantPath {
 		t.Fatalf("saved path = %q, want %q", res.SavedPath, wantPath)
@@ -1141,6 +1144,124 @@ func TestVisitorToAgentFileTransfer(t *testing.T) {
 			t.Fatalf("leftover temp file: %s", e.Name())
 		}
 	}
+}
+
+// TestP2PFileTransferDirectAndFallback verifies that file transfer prefers the
+// direct visitor -> agent P2P path (server audit shows a P2P result and no
+// relayed file stream), and transparently falls back to the server relay when
+// P2P is disabled on the agent, visitor or server.
+func TestP2PFileTransferDirectAndFallback(t *testing.T) {
+	run := func(t *testing.T, agentP2P, visitorP2P bool, serverP2P bool, wantTransport string) {
+		t.Helper()
+		s, certFile, _ := startServerWith(t, func(cfg *server.Config) {
+			cfg.P2PEnabled = serverP2P
+		})
+		base := "https://" + s.Addr()
+		rawHost := "HOST-E2F1-0001-0002-0003"
+		rawToken := "tkn_e2e_p2p_transfer"
+		recvDir := filepath.Join(t.TempDir(), "received")
+
+		agentCfg := &agent.Config{}
+		agentCfg.Server.Address = base
+		agentCfg.Server.CACert = certFile
+		agentCfg.Client.HostID = rawHost
+		agentCfg.Client.Token = rawToken
+		agentCfg.Client.Name = "e2e-p2p-agent"
+		agentCfg.FileTransfer.ReceiveDir = recvDir
+		agentCfg.FileTransfer.MaxFileSize = 8 << 20
+		agentCfg.P2P.Enabled = &agentP2P
+		a, err := agent.New(agentCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Start()
+		defer a.Stop()
+		waitFor(t, 10*time.Second, func() bool { return a.ClientID() != 0 })
+		if agentP2P {
+			waitFor(t, 5*time.Second, func() bool { return a.P2PListenAddr() != "" })
+		}
+
+		visitorCfg := &visitor.Config{}
+		visitorCfg.Server.Address = base
+		t.Setenv("TUNNEL_CA_FILE", certFile)
+		visitorCfg.Auth.Username = "admin"
+		visitorCfg.Auth.Password = "test-password-123"
+		visitorCfg.Auth.HostID = rawHost
+		visitorCfg.Auth.Token = rawToken
+		visitorCfg.Mode = "local_listen"
+		visitorCfg.P2P.Enabled = &visitorP2P
+		v, err := visitor.New(visitorCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer v.Stop()
+		waitFor(t, 10*time.Second, v.Connected)
+
+		data := make([]byte, 1234567)
+		if _, err := rand.Read(data); err != nil {
+			t.Fatal(err)
+		}
+		srcPath := filepath.Join(t.TempDir(), "p2p.bin")
+		if err := os.WriteFile(srcPath, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res, err := v.SendFilePath(context.Background(), srcPath, nil)
+		if err != nil {
+			t.Fatalf("SendFilePath failed: %v", err)
+		}
+		if res.Transport != wantTransport {
+			t.Fatalf("transport = %q, want %q", res.Transport, wantTransport)
+		}
+		got, err := os.ReadFile(res.SavedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, data) {
+			t.Fatal("received file content mismatch")
+		}
+
+		size := int64(len(data))
+		if wantTransport == "p2p" {
+			waitFor(t, 5*time.Second, func() bool {
+				entries, err := s.Store().ListAudit(200)
+				if err != nil {
+					return false
+				}
+				gotResult := false
+				for _, e := range entries {
+					if e.Action == "stream_close" && e.AccessMode.String == "file_transfer" && e.BytesIn >= size {
+						t.Fatalf("P2P transfer unexpectedly relayed through server: %+v", e)
+					}
+					if e.Action == "p2p_result" && e.AccessMode.String == "file_transfer_p2p" &&
+						e.Result == "allow" && e.BytesIn == size {
+						gotResult = true
+					}
+				}
+				return gotResult
+			})
+		} else {
+			waitFor(t, 5*time.Second, func() bool {
+				entries, err := s.Store().ListAudit(200)
+				if err != nil {
+					return false
+				}
+				for _, e := range entries {
+					if e.Action == "stream_close" && e.AccessMode.String == "file_transfer" && e.BytesIn >= size {
+						return true
+					}
+				}
+				return false
+			})
+		}
+	}
+
+	t.Run("direct_p2p", func(t *testing.T) { run(t, true, true, true, "p2p") })
+	t.Run("fallback_agent_disabled", func(t *testing.T) { run(t, false, true, true, "relay") })
+	t.Run("fallback_visitor_disabled", func(t *testing.T) { run(t, true, false, true, "relay") })
+	t.Run("fallback_server_disabled", func(t *testing.T) { run(t, true, true, false, "relay") })
 }
 
 type slowReader struct {

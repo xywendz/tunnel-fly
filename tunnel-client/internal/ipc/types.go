@@ -109,6 +109,7 @@ type FileTransferStatus struct {
 	Message      string `json:"message,omitempty"`
 	SavedPath    string `json:"saved_path,omitempty"`
 	SHA256       string `json:"sha256,omitempty"`
+	Transport    string `json:"transport,omitempty"` // p2p | relay
 	StartedAtMs  int64  `json:"started_at_ms,omitempty"`
 	FinishedAtMs int64  `json:"finished_at_ms,omitempty"`
 }

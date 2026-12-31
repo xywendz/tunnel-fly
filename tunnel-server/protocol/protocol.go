@@ -40,6 +40,15 @@ const (
 	FlagSrcChecked   Flags = 0x02
 	FlagRouteMode    Flags = 0x04 // host traffic proxy / CIDR route mode
 	FlagFileTransfer Flags = 0x08 // visitor -> agent file push
+	FlagP2P          Flags = 0x10 // direct visitor -> agent P2P session (phase 1: with FlagFileTransfer)
+)
+
+// P2P direct-connect protocol constants.
+const (
+	P2PProtocolVersion     = 1
+	P2PALPN                = "tunnel-fly-p2p/1"
+	P2PPurposeFileTransfer = "file_transfer"
+	P2PMaxCandidates       = 8
 )
 
 // Error codes shared by control plane and error frames.
@@ -63,6 +72,9 @@ const (
 	ErrFileChecksum     uint32 = 5004
 	ErrFileIO           uint32 = 5005
 	ErrFileCancelled    uint32 = 5006
+	ErrP2PUnavailable   uint32 = 6001
+	ErrP2PHandshake     uint32 = 6002
+	ErrP2PExpired       uint32 = 6003
 	ErrInternal         uint32 = 9001
 )
 
@@ -106,6 +118,12 @@ func ErrorMessage(code uint32) string {
 		return "file read/write failed"
 	case ErrFileCancelled:
 		return "file transfer cancelled"
+	case ErrP2PUnavailable:
+		return "p2p direct connection unavailable"
+	case ErrP2PHandshake:
+		return "p2p handshake failed"
+	case ErrP2PExpired:
+		return "p2p session expired"
 	default:
 		return "internal error"
 	}
@@ -131,6 +149,8 @@ type StreamHeader struct {
 func (h *StreamHeader) IsRouteMode() bool { return h.Flags&FlagRouteMode != 0 }
 
 func (h *StreamHeader) IsFileTransfer() bool { return h.Flags&FlagFileTransfer != 0 }
+
+func (h *StreamHeader) IsP2P() bool { return h.Flags&FlagP2P != 0 }
 
 func (h *StreamHeader) SourceAddr() netip.Addr {
 	return netip.AddrFrom16(h.SrcIP).Unmap()
@@ -317,6 +337,18 @@ type Message struct {
 	FileSize   int64  `json:"file_size,omitempty"`
 	SHA256     string `json:"sha256,omitempty"`
 	SavedPath  string `json:"saved_path,omitempty"`
+	// P2P direct-connect signaling and result frames (P2P_REGISTER /
+	// P2P_PREPARE / P2P_PREPARE_ACK / P2P_REQUEST / P2P_RESPONSE /
+	// P2P_BIND / P2P_BIND_ACK / P2P_RESULT).
+	P2PVersion     int      `json:"p2p_version,omitempty"`
+	P2PEndpoints   []string `json:"p2p_endpoints,omitempty"`
+	P2PCertFP      string   `json:"p2p_cert_fp,omitempty"`
+	P2PSessionID   string   `json:"p2p_session_id,omitempty"`
+	P2PTicket      string   `json:"p2p_ticket,omitempty"`
+	P2PPurpose     string   `json:"p2p_purpose,omitempty"`
+	P2PExpiresAtMs int64    `json:"p2p_expires_at_ms,omitempty"`
+	P2PTransport   string   `json:"p2p_transport,omitempty"`
+	P2PReason      string   `json:"p2p_reason,omitempty"`
 }
 
 type Service struct {

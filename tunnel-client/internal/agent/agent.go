@@ -51,6 +51,7 @@ type Agent struct {
 	svcIDs    map[string]uint32
 
 	fileTransfer FileTransferConfig
+	p2p          *p2pState
 
 	hostID    string
 	token     string
@@ -179,6 +180,7 @@ func (a *Agent) WaitConnected(timeout time.Duration) error {
 // Start launches the connection/reconnect loop in the background.
 func (a *Agent) Start() {
 	a.logger.Info("被控端启动", "host_id", a.hostID, "server", a.cfg.Server.Address, "state_file", a.stateFile)
+	a.startP2P()
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
@@ -204,6 +206,7 @@ func (a *Agent) Stop() {
 		a.ctrl = nil
 	}
 	a.mu.Unlock()
+	a.stopP2P()
 	a.wg.Wait()
 	a.clientID.Store(0)
 	a.connected.Store(false)
@@ -335,6 +338,7 @@ func (a *Agent) connectOnce() (retErr error) {
 		}
 		a.mu.Unlock()
 		_ = sess.Close()
+		a.clearP2PPending()
 		cid := a.clientID.Load()
 		a.clientID.Store(0)
 		if !a.stopped() {
@@ -383,6 +387,7 @@ func (a *Agent) connectOnce() (retErr error) {
 
 	hb := a.cfg.Client.HeartbeatInterval
 	a.initRegistrations(ctrl)
+	a.sendP2PRegister(ctrl)
 
 	controlDone := make(chan struct{})
 	go func() {
@@ -471,6 +476,8 @@ func (a *Agent) controlLoop(ctrl net.Conn, hb time.Duration) {
 				}
 			}
 			a.regMu.Unlock()
+		case "P2P_PREPARE":
+			a.handleP2PPrepare(ctrl, msg)
 		case "ERROR":
 			a.logger.Warn("server control error", "code", msg.Code, "message", msg.Message)
 		}
@@ -507,7 +514,7 @@ func (a *Agent) handleStream(stream net.Conn) {
 		return
 	}
 	if h.Protocol == protocol.ProtoFileTransfer || h.IsFileTransfer() {
-		if !h.IsFileTransfer() || h.Protocol != protocol.ProtoFileTransfer || h.IsRouteMode() || h.ServiceID != 0 {
+		if !h.IsFileTransfer() || h.Protocol != protocol.ProtoFileTransfer || h.IsRouteMode() || h.ServiceID != 0 || h.IsP2P() {
 			_ = protocol.WriteAck(stream, protocol.ErrProtoMismatch)
 			a.logger.Warn("被控端拒绝文件流（头部组合非法）", "request_id", h.RequestID, "proto", h.Protocol, "flags", h.Flags)
 			return

@@ -21,7 +21,7 @@ interface PickedFile { path: string; name: string; size: number }
 interface TransferRow {
   id: string; file_name: string; file_size: number; bytes_sent: number
   state: 'running' | 'completed' | 'failed' | 'cancelled' | string
-  message?: string; saved_path?: string; sha256?: string
+  message?: string; saved_path?: string; sha256?: string; transport?: string
   started_at_ms?: number; finished_at_ms?: number
 }
 type VisitorResult = Omit<ServiceResult, 'transfer'> & { logs?: string[]; transfer?: TransferRow }
@@ -291,7 +291,8 @@ export default function App() {
         const next = { ...r.transfer }
         setTransfer(next)
         if (next.state === 'completed') {
-          notify(`文件已传输到被控端：${next.saved_path || next.file_name}`)
+          const via = next.transport === 'p2p' ? 'P2P 直连' : '服务器中转'
+          notify(`文件已传输到被控端（${via}）：${next.saved_path || next.file_name}`)
         } else if (next.state === 'failed') {
           notify(next.message || '文件传输失败', true)
         } else if (next.state === 'cancelled') {
@@ -1192,6 +1193,11 @@ export default function App() {
                           <div className="transfer-result ok">
                             <div><span className="label">已保存到被控端：</span></div>
                             <div className="mono transfer-saved-path">{transfer.saved_path}</div>
+                            {transfer.transport && (
+                              <div className="mono transfer-sha">
+                                传输路径：{transfer.transport === 'p2p' ? 'P2P 直连（不经服务器）' : '服务器中转（P2P 不可用或已降级）'}
+                              </div>
+                            )}
                             {transfer.sha256 && <div className="mono transfer-sha">SHA-256：{transfer.sha256}</div>}
                           </div>
                         )}
@@ -1202,7 +1208,7 @@ export default function App() {
                           <div className="transfer-result info">{transfer.message || '已取消传输'}</div>
                         )}
                         {transfer.state === 'running' && (
-                          <div className="muted transfer-running-tip">文件正在经加密隧道发送到被控端，请保持访问端连接，不要关闭程序或断开当前目标。</div>
+                          <div className="muted transfer-running-tip">文件正在通过加密通道发送到被控端（优先 P2P 直连，失败自动经服务器中转），请保持访问端连接，不要关闭程序或断开当前目标。</div>
                         )}
                       </div>
                     )}

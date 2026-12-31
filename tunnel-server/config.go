@@ -27,6 +27,11 @@ type fileConfig struct {
 	JWTSecret           string   `yaml:"jwt_secret"`
 	WebDir              string   `yaml:"web_dir"`
 	CORSOrigins         []string `yaml:"cors_origins"`
+	P2P                 struct {
+		Enabled       *bool  `yaml:"enabled"`
+		SessionTTL    string `yaml:"session_ttl"`
+		MaxCandidates int    `yaml:"max_candidates"`
+	} `yaml:"p2p"`
 }
 
 // LoadConfigFile parses config.yml and merges it over defaults.
@@ -86,6 +91,22 @@ func LoadConfigFile(path string) (server.Config, error) {
 	}
 	if len(f.CORSOrigins) > 0 {
 		cfg.CORSOrigins = f.CORSOrigins
+	}
+	if f.P2P.Enabled != nil {
+		cfg.P2PEnabled = *f.P2P.Enabled
+	}
+	if f.P2P.SessionTTL != "" {
+		d, err := time.ParseDuration(f.P2P.SessionTTL)
+		if err != nil || d <= 0 {
+			return cfg, fmt.Errorf("invalid p2p.session_ttl %q", f.P2P.SessionTTL)
+		}
+		cfg.P2PSessionTTL = d
+	}
+	if f.P2P.MaxCandidates > 0 {
+		if f.P2P.MaxCandidates > 32 {
+			f.P2P.MaxCandidates = 32
+		}
+		cfg.P2PMaxCandidates = f.P2P.MaxCandidates
 	}
 	return cfg, nil
 }

@@ -36,7 +36,10 @@ type Config struct {
 	Routes   []protocol.Route   `yaml:"routes"`
 	// FileTransfer configures inbound file pushes from paired visitors.
 	FileTransfer FileTransferConfig `yaml:"file_transfer"`
-	Logging      struct {
+	// P2P configures direct visitor -> agent file transfer over a dedicated
+	// TCP listener, with automatic fallback to the server relay.
+	P2P     P2PConfig `yaml:"p2p"`
+	Logging struct {
 		Level string `yaml:"level"`
 		File  string `yaml:"file"`
 	} `yaml:"logging"`
@@ -91,6 +94,9 @@ func (c *Config) normalize() error {
 		}
 	}
 	if err := c.FileTransfer.normalize(); err != nil {
+		return err
+	}
+	if err := c.P2P.normalize(); err != nil {
 		return err
 	}
 	return nil

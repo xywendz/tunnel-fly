@@ -25,6 +25,12 @@ heartbeat_interval: "15s"
 # 单客户端最大并发流
 max_streams_per_client: 10000
 
+# ---- P2P 直连文件传输（第一阶段仅文件传输走直连，失败自动降级中转）----
+p2p:
+  enabled: true                # false 时拒绝全部 P2P 申请，访问端自动走服务器中转
+  session_ttl: "60s"           # 单次直连授权有效期
+  max_candidates: 8            # 下发给访问端的最大候选端点数量
+
 # ---- 管理员与密钥 ----
 # 首次启动创建的管理员用户名
 admin_user: "admin"

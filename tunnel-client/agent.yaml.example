@@ -29,6 +29,13 @@ file_transfer:
   receive_dir: "/var/lib/tunnel-fly/received"
   max_file_size: 4294967296   # 单文件上限（字节），默认 4 GiB
 
+# P2P 直连文件传输（访问端优先直连本机，失败自动降级服务端中转）
+p2p:
+  enabled: true
+  listen_addr: "0.0.0.0:0"       # 0 为随机高端口；需手工端口映射时固定端口
+  public_endpoints: []           # 手工端口映射入口，如 ["203.0.113.10:40000"]
+  auto_nat_mapping: false        # true 时尝试通过 UPnP IGD 自动映射公网端口
+
 # 可选：暴露单服务端口映射（非必需）
 # services:
 #   - name: "web"

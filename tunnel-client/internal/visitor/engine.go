@@ -58,6 +58,15 @@ type Engine struct {
 	rateMu    sync.Mutex
 	rateCount int
 	rateStart time.Time
+
+	// P2P direct-connect state for file transfer.
+	ctrlWriteMu    sync.Mutex
+	p2pCert        tls.Certificate
+	p2pCertFP      string
+	p2pPendingMu   sync.Mutex
+	p2pPendingResp map[uint64]chan protocol.Message
+	p2pStateMu     sync.Mutex
+	p2pFailUntil   time.Time
 }
 
 // RouteManager installs and clears the effective split routes on the host.
@@ -93,12 +102,19 @@ func New(cfg *Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	p2pCert, p2pFP, err := transport.GenerateP2PCertificate()
+	if err != nil {
+		return nil, fmt.Errorf("generate p2p certificate: %w", err)
+	}
 	e := &Engine{
-		cfg:      &c,
-		logger:   slog.Default(),
-		tlsCfg:   tlsCfg,
-		stopCh:   make(chan struct{}),
-		routeMgr: newRouteManager(c.TunName, slog.Default()),
+		cfg:            &c,
+		logger:         slog.Default(),
+		tlsCfg:         tlsCfg,
+		stopCh:         make(chan struct{}),
+		routeMgr:       newRouteManager(c.TunName, slog.Default()),
+		p2pCert:        p2pCert,
+		p2pCertFP:      p2pFP,
+		p2pPendingResp: make(map[uint64]chan protocol.Message),
 	}
 	return e, nil
 }
@@ -154,6 +170,14 @@ func (e *Engine) StackEndpoint() *channel.Endpoint {
 		return nil
 	}
 	return e.tun.Endpoint()
+}
+
+// writeControl serializes all control-stream writes; PING/PONG keepalive and
+// P2P signaling requests may otherwise interleave and corrupt frames.
+func (e *Engine) writeControl(ctrl net.Conn, msg protocol.Message) error {
+	e.ctrlWriteMu.Lock()
+	defer e.ctrlWriteMu.Unlock()
+	return protocol.WriteMessage(ctrl, msg)
 }
 
 func (e *Engine) stopped() bool {
@@ -439,7 +463,7 @@ func (e *Engine) connectOnce() (retErr error) {
 	e.ctrl = ctrl
 	e.mu.Unlock()
 	defer ctrl.Close()
-	if err := protocol.WriteMessage(ctrl, protocol.Message{
+	if err := e.writeControl(ctrl, protocol.Message{
 		Type:          "VISITOR_HELLO",
 		TunMTU:        e.cfg.MTU,
 		ClientVersion: visitorVersion,
@@ -463,6 +487,7 @@ func (e *Engine) connectOnce() (retErr error) {
 	}
 	e.clientID.Store(hello.ClientID)
 	e.connected.Store(true)
+	e.resetP2PFailure()
 	e.setRoutes(hello.Routes)
 	if err := e.routeMgr.Apply(hello.Routes); err != nil {
 		e.logger.Warn("install split routes failed", "err", err)
@@ -507,7 +532,7 @@ func (e *Engine) controlLoop(ctrl net.Conn, hb time.Duration) {
 		switch msg.Type {
 		case "PONG":
 		case "PING":
-			_ = protocol.WriteMessage(ctrl, protocol.Message{Type: "PONG", TimestampMs: msg.TimestampMs})
+			_ = e.writeControl(ctrl, protocol.Message{Type: "PONG", TimestampMs: msg.TimestampMs})
 		case "VISITOR_HELLO_ACK":
 			e.clientID.Store(msg.ClientID)
 			e.setRoutes(msg.Routes)
@@ -518,8 +543,11 @@ func (e *Engine) controlLoop(ctrl net.Conn, hb time.Duration) {
 				e.logger.Warn("apply pushed routes failed", "err", err)
 			}
 			e.logger.Info("routes updated", "count", len(msg.Routes))
+		case "P2P_RESPONSE":
+			e.deliverP2PResponse(msg)
 		case "ERROR":
 			e.logger.Warn("server control error", "code", msg.Code, "message", msg.Message)
+			e.failAllP2PPending(msg)
 		}
 	}
 }
@@ -532,7 +560,7 @@ func (e *Engine) keepAlive(ctrl net.Conn, hb time.Duration) {
 		case <-e.stopCh:
 			return
 		case <-ticker.C:
-			if err := protocol.WriteMessage(ctrl, protocol.Message{Type: "PING", TimestampMs: time.Now().UnixMilli()}); err != nil {
+			if err := e.writeControl(ctrl, protocol.Message{Type: "PING", TimestampMs: time.Now().UnixMilli()}); err != nil {
 				return
 			}
 		}

@@ -131,6 +131,7 @@ func (c *controller) runFileTransfer(ctx context.Context, engine *visitor.Engine
 			task.Status.FileSize = res.FileSize
 			task.Status.SavedPath = res.SavedPath
 			task.Status.SHA256 = res.SHA256
+			task.Status.Transport = res.Transport
 			task.Status.Message = "传输完成"
 		}
 		task.Status.FinishedAtMs = finished
