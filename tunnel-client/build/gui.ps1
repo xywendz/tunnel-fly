@@ -92,7 +92,7 @@ if (-not (Test-Path $svcOut)) {
     }
     else {
         Write-Host "==> Building $svcOut"
-        go build -trimpath -ldflags "-s -w" -o $svcOut ./cmd/tunnel-visitor-svc
+        go build -trimpath -ldflags "-s -w -X main.serviceVersion=$version" -o $svcOut ./cmd/tunnel-visitor-svc
         if ($LASTEXITCODE -ne 0) { throw "go build tunnel-visitor-svc failed" }
     }
 }

@@ -14,9 +14,9 @@ echo "==> Generating build-time TLS certificate"
 go run ./build/gencert
 
 build() {
-  local os="$1" arch="$2" pkg="$3" out="$4"
+  local os="$1" arch="$2" pkg="$3" out="$4" extra="${5:-}"
   echo "==> Building dist/$out ($os/$arch, $VERSION)"
-  GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w" \
+  GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w $extra" \
     -o "dist/$out" "./$pkg"
 }
 
@@ -32,7 +32,9 @@ build linux loong64 cmd/tunnel-visitor  tunnel-visitor-linux-loong64
 
 # Windows controlled-end agent and LocalSystem visitor service
 build windows amd64 cmd/tunnel-agent     tunnel-agent-windows-amd64.exe
-build windows amd64 cmd/tunnel-visitor-svc tunnel-visitor-svc-windows-amd64.exe
+# The privileged service reports its build version over IPC so the GUI can
+# detect a service binary left over from an older install.
+build windows amd64 cmd/tunnel-visitor-svc tunnel-visitor-svc-windows-amd64.exe "-X main.serviceVersion=$VERSION"
 
 # WinTUN's DLL is loaded from the service executable's directory (or System32),
 # so it must be shipped side-by-side with tunnel-visitor-svc*.exe.

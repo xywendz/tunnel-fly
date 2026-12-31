@@ -132,6 +132,15 @@ th { font-size: 11px; color: var(--muted); background: var(--surface-alt); }
 .table-wrap { overflow-x: auto; }
 th, td { vertical-align: middle; }
 td input, td select { min-width: 70px; }
+.token-cell { display: flex; align-items: center; gap: 4px; }
+.token-cell input { flex: 1; min-width: 120px; }
+.icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; flex: none; padding: 0;
+  border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface); color: var(--muted); cursor: pointer;
+}
+.icon-btn:hover { background: var(--surface-alt); color: var(--primary); }
 .toast-stack {
   position: fixed; right: 20px; bottom: 20px; z-index: 50;
   display: flex; flex-direction: column; align-items: flex-end; gap: 8px;

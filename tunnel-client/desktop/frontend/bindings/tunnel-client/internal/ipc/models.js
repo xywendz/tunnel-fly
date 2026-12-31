@@ -201,6 +201,20 @@ export class Status {
              */
             this["tun"] = undefined;
         }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["version"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | undefined}
+             */
+            this["auth_version"] = undefined;
+        }
 
         Object.assign(this, $$source);
     }

@@ -26,7 +26,7 @@ if errorlevel 1 exit /b 1
 
 echo [4/5] Building tunnel-visitor-svc.exe...
 pushd ..
-go build -trimpath -ldflags="-w -s" -o desktop\bin\tunnel-visitor-svc.exe .\cmd\tunnel-visitor-svc
+go build -trimpath -ldflags="-w -s -X main.serviceVersion=%VERSION%" -o desktop\bin\tunnel-visitor-svc.exe .\cmd\tunnel-visitor-svc
 if errorlevel 1 exit /b 1
 popd
 

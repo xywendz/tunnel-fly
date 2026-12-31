@@ -113,15 +113,25 @@ type FileTransferStatus struct {
 	FinishedAtMs int64  `json:"finished_at_ms,omitempty"`
 }
 
+// AuthProtocolVersion is the visitor authentication protocol implemented by
+// the privileged service. Version 2 pairs a controlled end by host_id + token
+// (the server hashes the token scoped by host_id). Services installed by older
+// builds report a lower value (or none at all) and would ignore host_id, so the
+// GUI rejects them with an explicit "please reinstall the service" message
+// instead of letting every visitor login fail with a cryptic server error.
+const AuthProtocolVersion = 2
+
 type Status struct {
-	Running    bool     `json:"running"`
-	Connected  bool     `json:"connected,omitempty"`
-	TargetID   string   `json:"target_id,omitempty"`
-	Mode       string   `json:"mode,omitempty"`
-	Server     string   `json:"server,omitempty"`
-	RouteCount int      `json:"route_count,omitempty"`
-	LocalAddrs []string `json:"local_addrs,omitempty"`
-	TUN        string   `json:"tun,omitempty"`
+	Running     bool     `json:"running"`
+	Connected   bool     `json:"connected,omitempty"`
+	TargetID    string   `json:"target_id,omitempty"`
+	Mode        string   `json:"mode,omitempty"`
+	Server      string   `json:"server,omitempty"`
+	RouteCount  int      `json:"route_count,omitempty"`
+	LocalAddrs  []string `json:"local_addrs,omitempty"`
+	TUN         string   `json:"tun,omitempty"`
+	Version     string   `json:"version,omitempty"`
+	AuthVersion int      `json:"auth_version,omitempty"`
 }
 
 type Response struct {

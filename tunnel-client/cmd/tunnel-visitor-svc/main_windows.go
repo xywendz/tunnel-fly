@@ -30,6 +30,11 @@ const serviceName = "TunnelFlyVisitor"
 
 const restrictedConfigSDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 
+// serviceVersion is stamped at build time (-X main.serviceVersion=<version>)
+// and reported over IPC so the GUI can detect a service binary left over from
+// an older install.
+var serviceVersion = "dev"
+
 func main() {
 	configPath := flag.String("config", ipc.ConfigPath, "path to visitor.yaml")
 	flag.Parse()
@@ -177,7 +182,7 @@ func newController(path string) *controller {
 	// Windows services have no console; mirror all slog output into the IPC
 	// ring buffer so connect/disconnect logs are visible in the GUI.
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, sink), nil)))
-	slog.Info("特权服务已启动", "pipe", ipc.PipeName)
+	slog.Info("特权服务已启动", "pipe", ipc.PipeName, "version", serviceVersion, "auth_version", ipc.AuthProtocolVersion)
 	return &controller{path: path, logs: sink, stopCh: make(chan struct{})}
 }
 
@@ -229,7 +234,11 @@ func (c *controller) startConfig(cfg *visitor.Config, raw *ipc.Config) ipc.Respo
 }
 
 func (c *controller) statusLocked() *ipc.Status {
-	st := &ipc.Status{Running: c.engine != nil}
+	st := &ipc.Status{
+		Running:     c.engine != nil,
+		Version:     serviceVersion,
+		AuthVersion: ipc.AuthProtocolVersion,
+	}
 	if c.cfg != nil {
 		st.Mode = c.cfg.Mode
 		st.Server = c.cfg.Server.Address

@@ -156,7 +156,7 @@ auth:
   - 主机ID 首次启动自动生成并保存，页面只读展示并支持复制（启动日志同时打印主机ID）。
   - 配对 Token 需在配置文件 / 本页填写，未配置时启动报错并提示；保存后经 DPAPI 加密写入 `config.json`。
   - 应用启动时若已保存过配置，自动启动被控端；服务端地址变化后自动重启被控端。
-- **访问端 Visitor 页**：目标被控端表格新增「主机ID」列，与「配对 Token」一起填写；连接时同时下发给特权服务。
+- **访问端 Visitor 页**：目标被控端表格新增「主机ID」列，与「配对 Token」一起填写；连接时同时下发给特权服务。Token 输入框提供眼睛图标，点击即可显示/隐藏明文（不限制查看）；缺少主机ID或 Token 的行会标记「待填写主机ID/Token」并禁用连接按钮。
 - **系统配置 / 登录页**：服务端地址全局生效；用户登录保留给访问端配对与桌面端会话使用，不再影响被控端上线。
 
 ## 八、安全与兼容说明
@@ -165,6 +165,8 @@ auth:
 - 主机ID 作为标识而非秘密；真正凭据是 Token。主机ID 公开后，没有 Token 仍无法访问被控端。
 - 旧版被控端（带 `auth.username/password`）升级后需在配置文件中补充 `client.token`（否则启动报错），首次启动会生成全新主机ID并登记为新客户端；旧客户端记录可在管理端删除。
 - 旧版访问端仅填 Token 的配对方式不再可用，需升级并在目标中补充主机ID与 Token。
+- **特权服务版本兼容**：Windows 访问端代理运行在独立的 LocalSystem 服务 `TunnelFlyVisitor` 中。升级 GUI 后若仍运行旧版 `tunnel-visitor-svc.exe`，旧服务会忽略 `host_id`，访问端登录服务端会持续返回 `2001`，表现为「一直无法连接到被控端」。IPC `status` 现携带 `auth_version`（当前为 2）与构建版本：GUI 发现 `auth_version` 低于预期时，直接把服务状态标记为不可用并提示「特权服务版本过旧，请点击一键安装服务 / 启动特权服务更新」，同时在点击「连接」时提前拦截，避免无休止重试。重新执行「一键安装服务」会用 GUI 同目录的新服务二进制重新注册并启动服务。
+- **服务端诊断日志**：`POST /api/v1/visitor/login` 拒绝时记录 `visitor login rejected reason=invalid_credentials|invalid_host_id|empty_token|host_not_registered|token_mismatch|agent_offline`（含 `host_id`、`username`、`remote_ip`），可直接定位访问端连不上的原因。
 
 ## 九、测试计划
 
@@ -178,5 +180,7 @@ auth:
 - 客户端测试：
   - 被控端未配置/非法 Token 启动报错；主机ID 自动生成并仅将 `host_id` 写入状态文件、持久化复用、显式 `client.host_id` 不读写状态文件、损坏文件报错；启动日志包含 `host_id`。
   - 访问端配置校验必须包含 `host_id`。
+  - IPC `ipc.Config → visitor.Config → visitor.yaml → LoadConfig` 往返保留 `host_id/username/password/token`。
+  - 特权服务认证协议版本兼容：当前版本通过、无 `auth_version` 的旧服务判定为过期并提示重装。
   - 桌面端配置读写保留主机ID、Token 仍 DPAPI 加密。
 - 端到端测试：被控端配置服务端地址 + Token 后自动生成主机ID上线；两台被控端同 Token 不同主机ID同时在线且访问端按主机ID正确配对；文件传输/断线重连/半开链路用例改用主机ID + Token 后全部通过。

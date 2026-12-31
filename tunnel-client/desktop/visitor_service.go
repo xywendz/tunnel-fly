@@ -82,8 +82,29 @@ func callIPC(req ipc.Request) (ServiceResult, uint64) {
 	return ServiceResult{OK: false, Message: msg}, 0
 }
 
+// outdatedServiceMessage explains that the running privileged service predates
+// the host_id + token pairing model and must be reinstalled from the GUI's
+// directory before a visitor connection can succeed.
+const outdatedServiceMessage = "特权服务 TunnelFlyVisitor 版本过旧（不支持主机ID + 配对 Token 认证），访问端会一直登录失败；请点击「一键安装服务 / 启动特权服务」更新特权服务后重试"
+
+// serviceVersionCompatible reports whether a privileged service status supports
+// the current visitor authentication protocol (host_id + token pairing).
+func serviceVersionCompatible(st *ipc.Status) (bool, string) {
+	if st == nil || st.AuthVersion < ipc.AuthProtocolVersion {
+		return false, outdatedServiceMessage
+	}
+	return true, ""
+}
+
 func (s *VisitorService) GetStatus() ServiceResult {
-	return s.call(ipc.Request{Action: "status"})
+	res := s.call(ipc.Request{Action: "status"})
+	if res.OK {
+		if ok, msg := serviceVersionCompatible(res.Status); !ok {
+			res.OK = false
+			res.Message = msg
+		}
+	}
+	return res
 }
 
 // StartTarget connects the visitor to the named controlled end selected on the
@@ -111,6 +132,15 @@ func (s *VisitorService) StartTarget(targetID string) ServiceResult {
 	}
 	if snap.sys.ServerAddress == "" || snap.username == "" || snap.password == "" {
 		return ServiceResult{OK: false, Message: "请先在系统配置中设置服务端地址并登录用户账号"}
+	}
+	// An outdated privileged service ignores host_id and would loop forever on
+	// server-side "invalid host/token" errors; refuse up front with a fix hint.
+	status := s.call(ipc.Request{Action: "status"})
+	if !status.OK {
+		return status
+	}
+	if ok, msg := serviceVersionCompatible(status.Status); !ok {
+		return ServiceResult{OK: false, Message: msg, Logs: status.Logs}
 	}
 	vc := snap.visitor
 	cfg := &ipc.Config{

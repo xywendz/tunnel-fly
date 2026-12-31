@@ -49,6 +49,28 @@ const transferStateLabel = (state?: string) => ({
   running: '传输中', completed: '传输成功', failed: '传输失败', cancelled: '已取消',
 } as Record<string, string>)[state || ''] || '未开始'
 
+// Eye icons used by the visitor pairing-token field to reveal plaintext.
+function EyeIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  )
+}
+function EyeOffIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.8 21.8 0 0 1 5.06-5.94" />
+      <path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c7 0 11 7 11 7a21.8 21.8 0 0 1-3.17 4.19" />
+      <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+      <line x1="1" y1="1" x2="23" y2="23" />
+    </svg>
+  )
+}
+
 // Compact "?" explanation: shows on hover, can be pinned by clicking.
 function Hint({ text }: { text: string }) {
   const [hover, setHover] = useState(false)
@@ -109,6 +131,8 @@ export default function App() {
 
   const [visitor, setVisitor] = useState<VisitorConfig>(new VisitorConfig())
   const [targets, setTargets] = useState<VisitorTargets>(new VisitorTargets())
+  // Per-target plaintext reveal toggle for the visitor pairing token field.
+  const [revealedTokens, setRevealedTokens] = useState<Record<string, boolean>>({})
   const [visitorStatus, setVisitorStatus] = useState<VisitorResult | null>(null)
   const [installCmd, setInstallCmd] = useState('')
   const [installing, setInstalling] = useState(false)
@@ -160,20 +184,25 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    SystemService.Load().then((s) => {
+    SystemService.Load().then(async (s) => {
       setSys({ ...s })
       setLoginUser(s.username || '')
       setLoginPass(s.password || '')
+      // Read the remaining persisted state only after Load() has populated the
+      // Go-side SystemService; issuing these calls in parallel with Load() can
+      // return empty values and hide saved visitor targets in the UI.
+      await Promise.all([
+        SystemService.Status().then((st) => setSysStatus({ ...st })).catch(() => {}),
+        SystemService.GetEnd().then((e) => setEnd({ ...e, routes: (e.routes || []) as unknown as RouteRow[] })).catch(() => {}),
+        SystemService.GetVisitor().then((v) => setVisitor(new VisitorConfig(v))).catch(() => {}),
+        SystemService.GetVisitorTargets().then((vt) => setTargets(new VisitorTargets(vt))).catch(() => {}),
+      ])
       if (s.server_address && s.username && s.password) {
         SystemService.Login(s.username, s.password).then((r) => {
           if (!r.ok) notify(r.message || '自动登录失败', true)
         }).catch(() => {})
       }
     }).catch((e) => notify(String(e), true))
-    SystemService.Status().then((s) => setSysStatus({ ...s })).catch(() => {})
-    SystemService.GetEnd().then((e) => setEnd({ ...e, routes: (e.routes || []) as unknown as RouteRow[] })).catch(() => {})
-    SystemService.GetVisitor().then((v) => setVisitor(new VisitorConfig(v))).catch(() => {})
-    SystemService.GetVisitorTargets().then((vt) => setTargets(new VisitorTargets(vt))).catch(() => {})
     VisitorService.InstallCommand().then(setInstallCmd).catch(() => {})
     UpdateService.Version().then(setAppVersion).catch(() => {})
 
@@ -614,7 +643,7 @@ export default function App() {
                   <div className="section-title"><h3>目标被控端</h3><Hint text="输入被控端自动生成并上报的主机ID 与配置的配对 Token（管理端「客户端」页也可查看），任意已登录用户均可连接该被控端；同一时刻只能连接一个被控端，切换目标时会自动断开旧连接并清理其分流路由。" /></div>
                   <div className="row">
                     <button className="btn sm primary" onClick={addTarget}>+ 添加被控端</button>
-                    <button className="btn sm" onClick={() => saveTargets(new VisitorTargets(targets), '目标被控端列表已保存（token 经 DPAPI 加密）')}>保存列表</button>
+                    <button className="btn sm" onClick={() => saveTargets(new VisitorTargets(targets), '目标被控端列表已保存')}>保存列表</button>
                   </div>
                 </div>
                 <div className="table-wrap">
@@ -625,16 +654,29 @@ export default function App() {
                         const selected = targets.selected === t.id
                         const active = connectedTargetId === t.id
                         const reconnecting = runningTargetId === t.id && !active
+                        const incomplete = !t.host_id?.trim() || !t.token?.trim()
+                        const revealed = !!revealedTokens[t.id]
                         return (
                           <tr key={t.id} className={(active || reconnecting || selected) ? 'selected-row' : ''}>
                             <td><input value={t.name} onChange={(e) => patchTarget(t.id, { name: e.target.value })} placeholder="例如：办公室主机" /></td>
                             <td><input className="mono" value={t.host_id || ''} onChange={(e) => patchTarget(t.id, { host_id: e.target.value })} placeholder="HOST-XXXX-XXXX-XXXX-XXXX" /></td>
-                            <td><input className="mono" type="password" value={t.token} onChange={(e) => patchTarget(t.id, { token: e.target.value })} placeholder="被控端上报的配对 token" /></td>
-                            <td><span className={`status-pill ${active ? 'ok' : reconnecting ? 'warn' : ''}`}>{active ? '当前连接' : reconnecting ? '被控端离线 / 重连中' : '未连接'}</span></td>
+                            <td>
+                              <div className="token-cell">
+                                <input className="mono" type={revealed ? 'text' : 'password'} value={t.token}
+                                  onChange={(e) => patchTarget(t.id, { token: e.target.value })}
+                                  placeholder="被控端上报的配对 token" />
+                                <button type="button" className="icon-btn" title={revealed ? '隐藏 token' : '显示明文 token'}
+                                  aria-label={revealed ? '隐藏 token' : '显示明文 token'} aria-pressed={revealed}
+                                  onClick={() => setRevealedTokens((m) => ({ ...m, [t.id]: !m[t.id] }))}>
+                                  {revealed ? <EyeOffIcon /> : <EyeIcon />}
+                                </button>
+                              </div>
+                            </td>
+                            <td><span className={`status-pill ${incomplete ? 'err' : active ? 'ok' : reconnecting ? 'warn' : ''}`}>{incomplete ? '待填写主机ID/Token' : active ? '当前连接' : reconnecting ? '被控端离线 / 重连中' : '未连接'}</span></td>
                             <td><div className="row">
                               {runningTargetId === t.id
                                 ? <button className="btn sm danger" onClick={() => disconnect()} disabled={switching}>断开连接</button>
-                                : <button className="btn sm primary" onClick={() => connectTarget(t.id)} disabled={switching}>连接</button>}
+                                : <button className="btn sm primary" onClick={() => connectTarget(t.id)} disabled={switching || incomplete} title={incomplete ? '请先填写主机ID与配对 token' : ''}>连接</button>}
                               <button className="btn sm danger" onClick={() => removeTarget(t.id)} disabled={switching}>删除</button>
                             </div></td>
                           </tr>

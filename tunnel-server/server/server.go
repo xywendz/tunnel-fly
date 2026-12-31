@@ -419,27 +419,32 @@ func (s *Server) apiVisitorLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.st.UserByUsername(req.Username)
 	if err != nil || u.Status != "active" || !auth.VerifyPassword(u.PasswordHash, req.Password) {
+		s.logger.Warn("visitor login rejected", "reason", "invalid_credentials", "username", req.Username, "remote_ip", remoteIP(r))
 		writeJSON(w, protocol.ErrAuthFailed, protocol.ErrorMessage(protocol.ErrAuthFailed), nil)
 		return
 	}
 	hostID, err := protocol.NormalizeHostID(req.HostID)
 	if err != nil {
+		s.logger.Warn("visitor login rejected", "reason", "invalid_host_id", "host_id", req.HostID, "username", req.Username, "remote_ip", remoteIP(r))
 		writeJSON(w, protocol.ErrTokenInvalid, "请输入正确的主机ID（示例：HOST-1A2B-3C4D-5E6F-7A8B）", nil)
 		return
 	}
 	token := strings.TrimSpace(req.Token)
 	if token == "" {
+		s.logger.Warn("visitor login rejected", "reason", "empty_token", "host_id", hostID, "username", req.Username, "remote_ip", remoteIP(r))
 		writeJSON(w, protocol.ErrTokenInvalid, "请输入被控端配对 token", nil)
 		return
 	}
 	client, err := s.st.ClientByHostID(hostID)
 	if err != nil {
+		s.logger.Warn("visitor login rejected", "reason", "host_not_registered", "host_id", hostID, "username", req.Username, "remote_ip", remoteIP(r))
 		writeJSON(w, protocol.ErrTokenInvalid, "主机ID或 token 不正确", nil)
 		return
 	}
 	hash := auth.HashHostToken(s.pepper, hostID, token)
 	tok, err := s.st.ValidToken(hash, uint32(client.ID), u.ID)
 	if err != nil {
+		s.logger.Warn("visitor login rejected", "reason", "token_mismatch", "host_id", hostID, "client_id", client.ID, "username", req.Username, "detail", err.Error(), "remote_ip", remoteIP(r))
 		writeJSON(w, protocol.ErrTokenInvalid, "主机ID或 token 不正确", nil)
 		return
 	}
@@ -448,6 +453,7 @@ func (s *Server) apiVisitorLogin(w http.ResponseWriter, r *http.Request) {
 	_, online := s.agents[clientID]
 	s.mu.RUnlock()
 	if !online {
+		s.logger.Warn("visitor login rejected", "reason", "agent_offline", "host_id", hostID, "client_id", clientID, "username", req.Username, "remote_ip", remoteIP(r))
 		writeJSON(w, protocol.ErrClientOffline, protocol.ErrorMessage(protocol.ErrClientOffline), nil)
 		return
 	}
