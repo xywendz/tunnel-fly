@@ -74,6 +74,14 @@ export class FileTransferStatus {
         }
         if (/** @type {any} */(false)) {
             /**
+             * p2p | relay
+             * @member
+             * @type {string | undefined}
+             */
+            this["transport"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
              * @member
              * @type {number | undefined}
              */

@@ -274,6 +274,7 @@ func (e *Engine) openP2PFileTransferStream(ctx context.Context) (net.Conn, strin
 }
 
 type p2pDialResult struct {
+	cand string
 	conn net.Conn
 	err  error
 }
@@ -293,7 +294,7 @@ func (e *Engine) dialP2PCandidates(ctx context.Context, info p2pResponseInfo) (n
 			defer wg.Done()
 			conn, err := dialP2PCandidate(dialCtx, cand, info, e.p2pCert)
 			select {
-			case results <- p2pDialResult{conn: conn, err: err}:
+			case results <- p2pDialResult{cand: cand, conn: conn, err: err}:
 			case <-dialCtx.Done():
 				if conn != nil {
 					_ = conn.Close()
@@ -305,7 +306,7 @@ func (e *Engine) dialP2PCandidates(ctx context.Context, info p2pResponseInfo) (n
 		wg.Wait()
 		close(results)
 	}()
-	var lastErr error
+	var errs []string
 	got := 0
 	for res := range results {
 		got++
@@ -328,13 +329,19 @@ func (e *Engine) dialP2PCandidates(ctx context.Context, info p2pResponseInfo) (n
 			return res.conn, nil
 		}
 		if res.err != nil {
-			lastErr = res.err
+			errs = append(errs, res.cand+": "+res.err.Error())
+		} else {
+			errs = append(errs, res.cand+": no connection")
 		}
 	}
-	if lastErr == nil {
-		lastErr = errors.New("all P2P candidates failed")
+	if len(errs) == 0 {
+		return nil, fmt.Errorf("all P2P candidates failed: %s", strings.Join(info.Endpoints, ", "))
 	}
-	return nil, lastErr
+	msg := "all P2P candidates failed: " + strings.Join(errs, "; ")
+	if len(msg) > 500 {
+		msg = msg[:500] + "..."
+	}
+	return nil, errors.New(msg)
 }
 
 func dialP2PCandidate(ctx context.Context, cand string, info p2pResponseInfo, cert tls.Certificate) (net.Conn, error) {

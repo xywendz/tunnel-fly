@@ -151,3 +151,34 @@ func TestDialP2PCandidateFingerprintAndHandshake(t *testing.T) {
 		t.Fatalf("unexpected server error on wrong ticket: %v", err)
 	}
 }
+
+func TestDialP2PCandidatesAggregatesErrors(t *testing.T) {
+	closedAddr := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		return addr
+	}
+	e := &Engine{cfg: &Config{}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	info := p2pResponseInfo{
+		SessionID: "s", Ticket: "t", AgentFP: strings.Repeat("a", 64),
+		Endpoints: []string{closedAddr(), closedAddr()},
+	}
+	conn, err := e.dialP2PCandidates(ctx, info)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if err == nil {
+		t.Fatal("expected dial failure")
+	}
+	for _, ep := range info.Endpoints {
+		if !strings.Contains(err.Error(), ep) {
+			t.Fatalf("aggregated error %q does not mention candidate %s", err, ep)
+		}
+	}
+}

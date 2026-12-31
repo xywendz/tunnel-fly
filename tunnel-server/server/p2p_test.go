@@ -51,6 +51,30 @@ func TestBuildP2PCandidatesAddsObservedPublicIP(t *testing.T) {
 	}
 }
 
+func TestBuildP2PCandidatesReservesSlotForObservedPublicIP(t *testing.T) {
+	s := &Server{cfg: Config{P2PMaxCandidates: 8}, logger: discardLogger()}
+	as := &AgentSession{RemoteIP: "120.204.171.15"}
+	registered := []string{
+		"192.168.1.118:35387", "172.17.0.1:35387", "172.19.0.1:35387",
+		"172.20.0.1:35387", "172.18.0.1:35387", "172.10.1.2:35387",
+		"172.21.0.1:35387", "127.0.0.1:35387",
+	}
+	as.setP2PRegistration(registered, strings.Repeat("a", 64), 1)
+	got := s.buildP2PCandidates(as)
+	if len(got) != 8 {
+		t.Fatalf("candidates len = %d: %v", len(got), got)
+	}
+	if got[0] != "120.204.171.15:35387" {
+		t.Fatalf("observed public candidate not prioritized: %v", got)
+	}
+	for _, ep := range got {
+		if ep == "120.204.171.15:35387" {
+			return
+		}
+	}
+	t.Fatalf("observed public candidate missing: %v", got)
+}
+
 func TestP2PAckWaiterDelivery(t *testing.T) {
 	as := &AgentSession{}
 	ch := make(chan protocol.Message, 1)

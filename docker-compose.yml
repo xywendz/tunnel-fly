@@ -17,6 +17,8 @@ services:
       - tunnel-data:/data
       # 启动前执行：cp tunnel-server/config.yml.example tunnel-server/config.yml
       - ./tunnel-server/config.yml:/data/config.yml:ro
+      # 日志/审计时间与宿主机时区保持一致
+      - /etc/localtime:/etc/localtime:ro
     # curl instead of busybox wget: busybox wget leaks ssl_client zombies on
     # HTTPS health checks inside Docker (PID 1 does not reap them).
     healthcheck:
@@ -40,6 +42,9 @@ services:
     ports:
       # Web Admin SPA；同源反向代理 /api 与 /tunnel 到 tunnel-server
       - "8080:80"
+    volumes:
+      # nginx 访问/错误日志时间与宿主机时区保持一致
+      - /etc/localtime:/etc/localtime:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/"]
       interval: 10s

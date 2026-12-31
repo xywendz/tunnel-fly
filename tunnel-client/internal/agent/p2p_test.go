@@ -213,3 +213,16 @@ func TestP2PRegisterMessageShape(t *testing.T) {
 		t.Fatalf("unexpected register message: %+v", msg)
 	}
 }
+
+func TestIsVirtualInterface(t *testing.T) {
+	for _, name := range []string{"docker0", "veth12ab", "br-9f3c", "virbr0", "cni0", "vmnet8"} {
+		if !isVirtualInterface(name) {
+			t.Errorf("expected %q to be filtered", name)
+		}
+	}
+	for _, name := range []string{"eth0", "enp3s0", "wlan0", "br0"} {
+		if isVirtualInterface(name) {
+			t.Errorf("expected %q to be kept", name)
+		}
+	}
+}

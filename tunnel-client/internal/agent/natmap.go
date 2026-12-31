@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -185,41 +186,93 @@ func candidateExternalPorts(listenPort int) []int {
 }
 
 func ssdpDiscoverIGD(timeout time.Duration) ([]string, error) {
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
 	dst := &net.UDPAddr{IP: net.IPv4(239, 255, 255, 250), Port: 1900}
-	for _, st := range []string{
+	// Some IGDs only answer specific search targets; query the common variants.
+	searchTargets := []string{
 		"urn:schemas-upnp-org:device:InternetGatewayDevice:1",
 		"urn:schemas-upnp-org:device:InternetGatewayDevice:2",
-	} {
-		msg := "M-SEARCH * HTTP/1.1\r\n" +
-			"HOST: 239.255.255.250:1900\r\n" +
-			"MAN: \"ssdp:discover\"\r\n" +
-			"MX: 1\r\n" +
-			"ST: " + st + "\r\n\r\n"
-		_, _ = conn.WriteToUDP([]byte(msg), dst)
+		"urn:schemas-upnp-org:service:WANIPConnection:1",
+		"urn:schemas-upnp-org:service:WANIPConnection:2",
+		"upnp:rootdevice",
+		"ssdp:all",
 	}
+	// Send from every non-virtual IPv4 interface: the kernel's default
+	// multicast route can pick the wrong NIC on multi-homed hosts (e.g. VPN
+	// or container bridges).
+	ips := localIPv4Addrs()
+	if len(ips) == 0 {
+		ips = []netip.Addr{netip.IPv4Unspecified()}
+	}
+	deadline := time.Now().Add(timeout)
+	locations := make(chan string, 32)
+	var wg sync.WaitGroup
+	sent := 0
+	for _, ip := range ips {
+		laddr := &net.UDPAddr{IP: net.IPv4zero, Port: 0}
+		if !ip.IsUnspecified() {
+			laddr.IP = net.IP(ip.AsSlice())
+		}
+		conn, err := net.ListenUDP("udp4", laddr)
+		if err != nil {
+			continue
+		}
+		sent++
+		wg.Add(1)
+		go func(c *net.UDPConn) {
+			defer wg.Done()
+			defer c.Close()
+			_ = c.SetReadDeadline(deadline)
+			for _, st := range searchTargets {
+				msg := "M-SEARCH * HTTP/1.1\r\n" +
+					"HOST: 239.255.255.250:1900\r\n" +
+					"MAN: \"ssdp:discover\"\r\n" +
+					"MX: 1\r\n" +
+					"ST: " + st + "\r\n\r\n"
+				_, _ = c.WriteToUDP([]byte(msg), dst)
+			}
+			buf := make([]byte, 4096)
+			for {
+				n, _, err := c.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				loc := parseSSDPLocation(string(buf[:n]))
+				if loc == "" {
+					continue
+				}
+				select {
+				case locations <- loc:
+				default:
+				}
+			}
+		}(conn)
+	}
+	if sent == 0 {
+		return nil, errors.New("no usable network interface for SSDP")
+	}
+	go func() {
+		wg.Wait()
+		close(locations)
+	}()
 	seen := make(map[string]struct{})
 	var out []string
-	buf := make([]byte, 4096)
+	timer := time.NewTimer(timeout + 200*time.Millisecond)
+	defer timer.Stop()
+collect:
 	for {
-		n, _, err := conn.ReadFromUDP(buf)
-		if err != nil {
-			break
+		select {
+		case loc, ok := <-locations:
+			if !ok {
+				break collect
+			}
+			if _, dup := seen[loc]; dup {
+				continue
+			}
+			seen[loc] = struct{}{}
+			out = append(out, loc)
+		case <-timer.C:
+			break collect
 		}
-		loc := parseSSDPLocation(string(buf[:n]))
-		if loc == "" {
-			continue
-		}
-		if _, ok := seen[loc]; ok {
-			continue
-		}
-		seen[loc] = struct{}{}
-		out = append(out, loc)
 	}
 	if len(out) == 0 {
 		return nil, errors.New("no SSDP response")

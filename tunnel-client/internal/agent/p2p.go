@@ -187,6 +187,24 @@ func (a *Agent) p2pAcceptLoop(st *p2pState) {
 	}
 }
 
+// virtualInterfacePrefixes lists interface-name prefixes that belong to
+// container/VM bridges rather than a LAN the visitor could reach. Advertising
+// their addresses only leaks private topology and muddies dial diagnostics.
+var virtualInterfacePrefixes = []string{
+	"docker", "veth", "virbr", "vmnet", "vboxnet", "br-", "cni", "flannel",
+	"kube", "podman", "calico", "weave",
+}
+
+func isVirtualInterface(name string) bool {
+	n := strings.ToLower(name)
+	for _, prefix := range virtualInterfacePrefixes {
+		if strings.HasPrefix(n, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func localIPv4Addrs() []netip.Addr {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -195,7 +213,7 @@ func localIPv4Addrs() []netip.Addr {
 	seen := make(map[netip.Addr]struct{})
 	var out []netip.Addr
 	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 {
+		if iface.Flags&net.FlagUp == 0 || isVirtualInterface(iface.Name) {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -280,7 +298,9 @@ func (a *Agent) sendP2PRegister(ctrl net.Conn) {
 	}
 	if err := a.writeControl(ctrl, msg); err != nil {
 		a.logger.Debug("send P2P_REGISTER failed", "err", err)
+		return
 	}
+	a.logger.Info("被控端 P2P 候选端点已上报", "endpoints", msg.P2PEndpoints)
 }
 
 // reportP2P re-registers endpoints on the current control stream (used when an

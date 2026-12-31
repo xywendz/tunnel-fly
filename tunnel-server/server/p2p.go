@@ -172,36 +172,54 @@ func isHexString(s string) bool {
 
 // buildP2PCandidates combines the agent-declared endpoints with a best-effort
 // public candidate derived from the agent's observed WSS source IP and each
-// declared listen port (useful for public hosts and 1:1 NAT).
+// declared listen port (useful for public hosts and 1:1 NAT). Public
+// candidates are added first so that hosts with many virtual interfaces
+// (Docker bridges, VPNs, ...) cannot fill the candidate budget and push out
+// the only remotely reachable endpoint.
 func (s *Server) buildP2PCandidates(as *AgentSession) []string {
 	registered, _, _ := as.p2pRegistration()
 	max := s.cfg.P2PMaxCandidates
 	if max <= 0 {
 		max = protocol.P2PMaxCandidates
 	}
-	out := make([]string, 0, len(registered)+2)
-	seen := make(map[string]struct{}, len(registered)+2)
+	out := make([]string, 0, max)
+	seen := make(map[string]struct{}, max)
 	add := func(ep string) {
+		if ep == "" {
+			return
+		}
 		if _, ok := seen[ep]; ok || len(out) >= max {
 			return
 		}
 		seen[ep] = struct{}{}
 		out = append(out, ep)
 	}
-	ports := make(map[uint16]struct{})
+	var ports []uint16
+	portSeen := make(map[uint16]struct{})
 	for _, ep := range registered {
-		add(ep)
-		if ap, err := netip.ParseAddrPort(ep); err == nil {
-			ports[ap.Port()] = struct{}{}
+		ap, err := netip.ParseAddrPort(ep)
+		if err != nil {
+			continue
 		}
+		if _, ok := portSeen[ap.Port()]; ok {
+			continue
+		}
+		portSeen[ap.Port()] = struct{}{}
+		ports = append(ports, ap.Port())
 	}
 	if pub, err := netip.ParseAddr(strings.TrimSpace(as.RemoteIP)); err == nil {
 		pub = pub.Unmap()
 		if pub.IsValid() && !pub.IsUnspecified() && !pub.IsMulticast() {
-			for port := range ports {
+			for _, port := range ports {
 				add(netip.AddrPortFrom(pub, port).String())
 			}
 		}
+	}
+	for _, ep := range registered {
+		if len(out) >= max {
+			break
+		}
+		add(ep)
 	}
 	return out
 }
