@@ -94,8 +94,8 @@ cd desktop && build-desktop.bat
 一键构建与校验（输出到 `tunnel-client/dist/`）：
 
 ```bash
-bash build/agent.sh     # 仅交叉编译被控端 Agent（默认 8 个平台目标，见「四、被控端 Agent 交叉编译」）
-bash build/cli.sh       # 8 个 CLI 交叉编译产物（agent + visitor + Windows 特权服务）
+bash build/agent.sh     # 交叉编译被控端 Agent（默认 8 个平台目标）并生成各系统安装包到 dist/packages/
+bash build/cli.sh       # CLI 交叉编译产物（agent + visitor + Windows 特权服务）+ Agent 安装包
 pwsh build/gui.ps1      # Windows 桌面 GUI（TunnelFly.exe）+ 访问端特权服务 + WinTUN；若已安装 NSIS 同时产出安装程序
 pwsh build/installer.ps1 # 仅重新打包 Windows 安装程序（读取 dist/ 下已有产物）
 bash build/verify.sh    # Go/vet/test、Wails bindings、前端构建、交叉编译全量校验
@@ -121,6 +121,7 @@ bash build/agent.sh linux/amd64              # 只编译指定目标（可传多
 bash build/agent.sh linux/amd64 windows/amd64
 VERSION=v1.2.3 bash build/agent.sh           # 注入版本号（-X tunnel-client/internal/agent.agentVersion）
 OUT_DIR=/tmp/agent-out bash build/agent.sh   # 自定义输出目录
+NO_PACKAGE=1 bash build/agent.sh             # 只编译二进制，跳过安装包
 ```
 
 Windows PowerShell（脚本仅含 ASCII 字符，兼容 Windows PowerShell 5.1）：
@@ -132,9 +133,10 @@ cd tunnel-client
 .\build\agent.ps1 -Targets linux/amd64,windows/amd64
 $env:VERSION="v1.2.3"; .\build\agent.ps1              # 注入版本号
 .\build\agent.ps1 -OutDir out                         # 自定义输出目录
+.\build\agent.ps1 -NoPackage                          # 只编译二进制，跳过安装包
 ```
 
-两个脚本行为一致：先执行 `go run ./build/gencert` 确保内嵌 CA 证书存在（已有则复用，不覆盖；轮换用 `-force`），再以 `CGO_ENABLED=0`、`GOWORK=off`、`-trimpath -ldflags "-s -w -X ..."` 编译，产物统一命名为 `dist/tunnel-agent-<os>-<arch>[.exe]`。
+两个脚本行为一致：先执行 `go run ./build/gencert` 确保内嵌 CA 证书存在（已有则复用，不覆盖；轮换用 `-force`），再以 `CGO_ENABLED=0`、`GOWORK=off`、`-trimpath -ldflags "-s -w -X ..."` 编译，产物统一命名为 `dist/tunnel-agent-<os>-<arch>[.exe]`；随后为每个已构建目标生成对应系统的安装包到 `dist/packages/`（见下文「4. 安装包」）。
 
 ### 2. 默认目标与产物
 
@@ -168,9 +170,59 @@ GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=loong64 \
 - Agent 运行仅需单个二进制 + `agent.yaml`（`server.address` 与必填的 `client.token`，未配置 token 启动报错）；主机ID 首次启动自动生成并打印在启动日志中，无需额外资源文件。
 - 若需同时编译访问端 CLI（`tunnel-visitor`）与 Windows 特权服务（`tunnel-visitor-svc`），使用 `bash build/cli.sh` 或 `bash build/verify.sh`。
 
+### 4. 安装包（deb / rpm / tar.gz / zip）
+
+`agent.sh` / `agent.ps1` 在编译每个目标后会自动调用 `build/agentpkg`（独立 Go 模块，纯 Go 打包，无需目标平台工具链）在 `dist/packages/` 生成对应系统的安装包；`build/cli.sh` 也会为它构建的 Agent 目标生成同样的安装包。也可单独为某个已有二进制打包：
+
+```bash
+bash build/package-agent.sh linux amd64 dist/tunnel-agent-linux-amd64
+# 可选环境变量：VERSION=v1.2.3、SOURCE_DATE_EPOCH=<unix>（可复现构建）
+```
+
+| 目标 | 安装包 | 适用系统 |
+|---|---|---|
+| `linux/amd64` / `arm64` / `loong64` / `386` | `tunnel-agent_<版本>_<arch>.deb` | Debian / Ubuntu / 统信 UOS / 银河麒麟（桌面）等 dpkg 系 |
+| 同上 | `tunnel-agent-<版本>-<release>.<arch>.rpm` | RHEL / CentOS / openEuler / Anolis / 银河麒麟（服务器）等 rpm 系 |
+| 同上 | `tunnel-agent-<版本>-linux-<arch>.tar.gz` | 任意带 systemd 的 Linux（通用安装包） |
+| `windows/amd64` / `arm64` | `tunnel-agent-<版本>-windows-<arch>.zip` | Windows 命令行被控端 |
+| `darwin/amd64` / `arm64` | `tunnel-agent-<版本>-darwin-<arch>.tar.gz` | macOS 命令行被控端 |
+
+Linux 安装包（deb / rpm / tar.gz）内容与安装位置一致：
+
+| 文件 | 路径 | 权限 / 属主 |
+|---|---|---|
+| 二进制 | `/usr/local/bin/tunnel-agent` | `0755 root:root` |
+| 配置文件 | `/etc/tunnel-fly/agent.yaml` | `0640 root:tunnel-fly`（`token: "${TUNNEL_TOKEN}"`） |
+| 环境变量文件 | `/etc/tunnel-fly/agent.env` | `0600 root:root`（填写 `TUNNEL_TOKEN`） |
+| systemd 单元 | `/usr/lib/systemd/system/tunnel-agent.service` | `0644 root:root` |
+| 通用 tar.gz 额外包含 | `install.sh`、`README.md` | — |
+
+安装脚本 / maintainer 脚本会自动：创建 `tunnel-fly` 系统用户与组，创建 `/var/lib/tunnel-fly`（0700）、`/var/lib/tunnel-fly/received`（0750）、`/var/log/tunnel-fly`（0755），执行 `systemctl daemon-reload`；升级时保留已有 `/etc/tunnel-fly/agent.yaml` 与 `agent.env` 并重启正在运行的服务；首次安装时若已配置真实配对 Token 则自动 `enable --now`，否则只提示配置命令（避免未配置 Token 时反复崩溃重启）。
+
+```bash
+# Debian / Ubuntu / UOS / 麒麟桌面
+sudo dpkg -i tunnel-agent_<版本>_amd64.deb
+# 若提示缺少依赖：sudo apt-get -f install
+
+# RHEL / CentOS / openEuler / Anolis / 麒麟服务器
+sudo rpm -ivh tunnel-agent-<版本>-1.x86_64.rpm      # 升级：sudo rpm -Uvh ...
+
+# 通用 Linux 安装包
+tar -xzf tunnel-agent-<版本>-linux-amd64.tar.gz
+cd tunnel-agent-<版本>-linux-amd64
+sudo sh install.sh                                   # 卸载：sudo sh install.sh uninstall [--purge]
+
+# 配置并启动（三种安装方式一致）
+sudo vi /etc/tunnel-fly/agent.yaml                   # 修改 server.address 与可访问网段 routes
+sudo vi /etc/tunnel-fly/agent.env                    # 设置 TUNNEL_TOKEN=<配对 Token>
+sudo systemctl enable --now tunnel-agent
+```
+
+卸载：`sudo apt remove tunnel-agent` / `sudo rpm -e tunnel-agent`（`dpkg --purge tunnel-agent` 会同时清理 `/var/lib/tunnel-fly`、`/var/log/tunnel-fly` 与 `tunnel-fly` 用户）。Windows / macOS 安装包为便携压缩包，解压后按包内 `README.txt` 填写 `agent.yaml` 并执行 `tunnel-agent -config agent.yaml`。
+
 ## 五、Linux / 麒麟 被控端 Agent systemd 服务部署
 
-被控端 Agent **零特权**：无需 root、TUN 设备、IP 转发或额外 Linux capability，只需能够出站连接服务端 `wss://...:443` 并拨号声明的内网目标。推荐以专用非特权用户 + systemd 服务常驻运行，断线后自动重连。
+被控端 Agent **零特权**：无需 root、TUN 设备、IP 转发或额外 Linux capability，只需能够出站连接服务端 `wss://...:443` 并拨号声明的内网目标。推荐以专用非特权用户 + systemd 服务常驻运行，断线后自动重连。使用「四.4」生成的 deb / rpm / tar.gz 安装包可自动完成下述二进制、配置、用户与 systemd 单元部署；以下为手工部署步骤。
 
 ### 1. 安装二进制
 
@@ -244,7 +296,7 @@ StateDirectory=tunnel-fly
 StateDirectoryMode=0700
 LogsDirectory=tunnel-fly
 LogsDirectoryMode=0755
-EnvironmentFile=/etc/tunnel-fly/agent.env
+EnvironmentFile=-/etc/tunnel-fly/agent.env
 ExecStart=/usr/local/bin/tunnel-agent -config /etc/tunnel-fly/agent.yaml
 Restart=always
 RestartSec=2

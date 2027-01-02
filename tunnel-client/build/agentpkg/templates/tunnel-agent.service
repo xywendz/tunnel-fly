@@ -1,0 +1,27 @@
+[Unit]
+Description=TunnelFly Controlled-End Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tunnel-fly
+Group=tunnel-fly
+StateDirectory=tunnel-fly
+StateDirectoryMode=0700
+LogsDirectory=tunnel-fly
+LogsDirectoryMode=0755
+EnvironmentFile=-/etc/tunnel-fly/agent.env
+ExecStart=/usr/local/bin/tunnel-agent -config /etc/tunnel-fly/agent.yaml
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

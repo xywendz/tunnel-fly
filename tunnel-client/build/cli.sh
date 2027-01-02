@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Build all tunnel-client CLI daemons (pure Go, CGO_ENABLED=0).
-# Outputs to tunnel-client/dist/, one binary per OS/arch.
+# Outputs to tunnel-client/dist/, one binary per OS/arch; install packages for
+# the built agents go to tunnel-client/dist/packages/ (see build/agentpkg).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export GOWORK=off
 export CGO_ENABLED=0
 VERSION="${VERSION:-$(git describe --tags --always 2>/dev/null || echo dev)}"
+export VERSION
 
 mkdir -p dist
 
@@ -35,6 +37,14 @@ build windows amd64 cmd/tunnel-agent     tunnel-agent-windows-amd64.exe
 # The privileged service reports its build version over IPC so the GUI can
 # detect a service binary left over from an older install.
 build windows amd64 cmd/tunnel-visitor-svc tunnel-visitor-svc-windows-amd64.exe "-X main.serviceVersion=$VERSION"
+
+# Agent install packages (Linux: deb + rpm + tar.gz, Windows: zip)
+if [ "${NO_PACKAGE:-0}" != "1" ]; then
+  bash build/package-agent.sh linux amd64 dist/tunnel-agent-linux-amd64
+  bash build/package-agent.sh linux arm64 dist/tunnel-agent-linux-arm64
+  bash build/package-agent.sh linux loong64 dist/tunnel-agent-linux-loong64
+  bash build/package-agent.sh windows amd64 dist/tunnel-agent-windows-amd64.exe
+fi
 
 # WinTUN's DLL is loaded from the service executable's directory (or System32),
 # so it must be shipped side-by-side with tunnel-visitor-svc*.exe. Skip copying

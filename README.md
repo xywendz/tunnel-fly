@@ -150,7 +150,7 @@ tunnel-fly/
 │   ├── cmd/                  # tunnel-agent / tunnel-visitor / tunnel-visitor-svc
 │   ├── internal/             # protocol / transport / forward / agent / visitor / ipc / logging
 │   ├── desktop/              # 独立 Go module：Wails3 + React/TS 桌面客户端
-│   ├── build/                # agent.sh / agent.ps1 / cli.sh / gui.ps1 / installer.ps1 / verify.sh / gencert
+│   ├── build/                # agent.sh / agent.ps1 / cli.sh / gui.ps1 / installer.ps1 / verify.sh / gencert / agentpkg（安装包打包）
 │   ├── tests/                # 独立 Go module：跨模块端到端测试（e2e_test.go）
 │   └── README.md
 ├── tunnel-admin/             # React + TS + Vite Web 控制台（dist/ 提交到仓库供托管）
@@ -213,13 +213,14 @@ GOWORK=off CGO_ENABLED=0 go build -o bin/tunnel-agent  ./cmd/tunnel-agent
 GOWORK=off CGO_ENABLED=0 go build -o bin/tunnel-visitor ./cmd/tunnel-visitor
 
 # 一键交叉编译（产物输出到 tunnel-client/dist/）
-bash build/agent.sh                 # 仅 Agent：默认 8 个平台目标
+bash build/agent.sh                 # 仅 Agent：默认 8 个平台目标，并生成各系统安装包到 dist/packages/
 bash build/agent.sh linux/amd64     # 只编译指定目标
-bash build/cli.sh                   # Agent + Visitor + Windows 特权服务
+bash build/cli.sh                   # Agent + Visitor + Windows 特权服务 + Agent 安装包
 ```
 
 - Agent 默认目标：`linux/amd64`、`linux/arm64`、`linux/loong64`、`linux/386`、`windows/amd64`、`windows/arm64`、`darwin/amd64`、`darwin/arm64`，产物命名为 `dist/tunnel-agent-<os>-<arch>[.exe]`。
-- Windows PowerShell 可使用行为一致的 `tunnel-client\build\agent.ps1`（`-Targets`、`-OutDir`、`VERSION` 环境变量）。
+- 每个目标同时生成安装包到 `dist/packages/`：Linux 产出 `.deb`（Debian/Ubuntu/UOS/麒麟桌面）、`.rpm`（RHEL/CentOS/openEuler/Anolis/麒麟服务器）与通用 `.tar.gz`（含 `agent.yaml`、`agent.env`、`tunnel-agent.service` 与 `install.sh`），Windows 产出 `.zip`，macOS 产出 `.tar.gz`；设置 `NO_PACKAGE=1` 可跳过打包（详见 `tunnel-client/README.md`「四.4 安装包」）。
+- Windows PowerShell 可使用行为一致的 `tunnel-client\build\agent.ps1`（`-Targets`、`-OutDir`、`-NoPackage`、`VERSION` 环境变量）。
 - 版本号通过 `-ldflags "-X tunnel-client/internal/agent.agentVersion=<版本>"` 注入，会随 `agent/login` 上报并展示在管理端。
 
 ### 4. Web 控制台开发（tunnel-admin）
@@ -285,10 +286,10 @@ bash tunnel-client/build/verify.sh
 `.github/workflows/build.yml` 在 `push tags v*`、PR 与手动触发时运行：
 
 1. **verify**：安装 Go 1.26、Node 22 与 Wails3，执行 `tunnel-client/build/verify.sh`。
-2. **cli**：执行 `tunnel-client/build/cli.sh` 构建各平台 CLI 产物并上传归档。
+2. **cli**：执行 `tunnel-client/build/cli.sh` 与 `tunnel-client/build/agent.sh` 构建各平台 CLI 产物与 Agent 各系统安装包（deb / rpm / tar.gz / zip）并上传归档。
 3. **desktop**：在 `windows-latest` 上执行 `tunnel-client/build/gui.ps1` 构建桌面端与安装程序。
 
-推送 `v*` 标签时会生成各平台归档与 `checksums.txt` 并发布到 GitHub Releases，供桌面端自动更新使用。
+推送 `v*` 标签时会生成各平台归档、Agent 各系统安装包与 `checksums.txt` 并发布到 GitHub Releases，供桌面端自动更新与 Agent 安装使用。
 
 ### 9. 开发约定
 
@@ -335,6 +336,26 @@ docker compose logs -f tunnel-server
 
 ### 3. 部署被控端 Agent（Linux / 麒麟，推荐 systemd）
 
+**方式一：使用安装包（推荐）**
+
+`bash tunnel-client/build/agent.sh` 会在 `tunnel-client/dist/packages/` 为每个目标生成安装包；Linux 安装包（`.deb` / `.rpm` / 通用 `.tar.gz`）已包含二进制、配置文件模板（`/etc/tunnel-fly/agent.yaml`、`/etc/tunnel-fly/agent.env`）与 systemd 单元（`/usr/lib/systemd/system/tunnel-agent.service`），Windows 为 `.zip`、macOS 为 `.tar.gz`（便携包，解压后按包内 `README.txt` 运行）：
+
+```bash
+# Debian / Ubuntu / 统信 UOS / 银河麒麟（桌面）
+sudo dpkg -i tunnel-client/dist/packages/tunnel-agent_*_amd64.deb
+
+# RHEL / CentOS / openEuler / Anolis / 银河麒麟（服务器）
+sudo rpm -ivh tunnel-client/dist/packages/tunnel-agent-*.x86_64.rpm
+
+# 通用 Linux（带 systemd）
+tar -xzf tunnel-client/dist/packages/tunnel-agent-*-linux-amd64.tar.gz
+sudo sh tunnel-agent-*-linux-amd64/install.sh
+```
+
+安装脚本会自动创建 `tunnel-fly` 系统用户与配置/状态/日志目录并执行 `systemctl daemon-reload`；随后编辑 `/etc/tunnel-fly/agent.yaml`（`server.address`、`routes`）与 `/etc/tunnel-fly/agent.env`（`TUNNEL_TOKEN=<配对 Token>`），执行 `sudo systemctl enable --now tunnel-agent` 即可（安装时已配置 Token 会自动启用并启动）。升级保留已有配置；卸载用 `apt remove` / `rpm -e` / `install.sh uninstall [--purge]`。
+
+**方式二：手动安装**
+
 ```bash
 # 构建或获取对应架构二进制（示例：amd64；龙芯用 linux/loong64）
 bash tunnel-client/build/agent.sh linux/amd64
@@ -379,7 +400,7 @@ EOF
 sudo chown root:root /etc/tunnel-fly/agent.env && sudo chmod 0600 /etc/tunnel-fly/agent.env
 ```
 
-使用仓库中的 `tunnel-client/tunnel-agent.service` 作为 systemd 单元（`User=tunnel-fly`、`LogsDirectory=tunnel-fly`、`EnvironmentFile=-/etc/tunnel-fly/agent.env`）：
+使用仓库中的 `tunnel-client/tunnel-agent.service` 作为 systemd 单元（含 `User=tunnel-fly`、`StateDirectory=tunnel-fly`、`LogsDirectory=tunnel-fly`、`EnvironmentFile=-/etc/tunnel-fly/agent.env` 与 `NoNewPrivileges`/`ProtectSystem` 等加固项；安装包内使用同一份单元）：
 
 ```bash
 sudo cp tunnel-client/tunnel-agent.service /etc/systemd/system/
@@ -388,7 +409,7 @@ sudo systemctl enable --now tunnel-agent
 journalctl -u tunnel-agent -f       # 查看 host_id=... 与连接/断开/重连日志
 ```
 
-> 若希望主机ID状态文件保存到 systemd 管理的 `/var/lib/tunnel-fly`（而不是用户主目录下），可参照 `tunnel-client/README.md` 在单元中补充 `StateDirectory=tunnel-fly` 与 `StateDirectoryMode=0700`。
+> 主机ID 状态文件默认保存在 systemd `StateDirectory` 提供的 `/var/lib/tunnel-fly/agent-state.json`（目录 0700、文件 0600）；如使用自定义单元，请保留 `StateDirectory=tunnel-fly` 或显式设置 `client.state_file`。
 
 - Agent **无需 root / TUN / IP 转发**，只要求能出站访问服务端 WSS 端口与内网目标。
 - 主机ID 保存在状态文件（`$STATE_DIRECTORY/agent-state.json`，默认 `~/.config/tunnel-fly/agent-state.json`），删除该文件可重新生成。

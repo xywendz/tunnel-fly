@@ -47,10 +47,16 @@ jobs:
           go-version: "1.26"
       - name: Build CLI binaries (generates build-time TLS certificate)
         run: bash tunnel-client/build/cli.sh
+      - name: Build agent install packages (all platforms)
+        run: bash tunnel-client/build/agent.sh
       - uses: actions/upload-artifact@v4
         with:
           name: tunnel-client-cli
-          path: tunnel-client/dist/*
+          path: |
+            tunnel-client/dist/tunnel-agent-*
+            tunnel-client/dist/tunnel-visitor-*
+            tunnel-client/dist/wintun.dll
+            tunnel-client/dist/packages/*
           if-no-files-found: error
 
   # ---------- Windows desktop GUI: Wails3 + React (pure Go) ----------
@@ -110,6 +116,12 @@ jobs:
       - name: Prepare release assets
         run: |
           cd artifacts
+          # Agent install packages (deb/rpm/tar.gz/zip) may arrive inside a
+          # packages/ subdirectory from the cli artifact; flatten them.
+          if [ -d packages ]; then
+            mv packages/* .
+            rmdir packages
+          fi
           : > checksums.txt
           # Desktop GUI, its privileged service and WinTUN DLL ship together:
           # the installer expects tunnel-visitor-svc.exe next to TunnelFly.exe,
@@ -142,6 +154,10 @@ jobs:
               *.dll)
                 # wintun.dll is bundled in the Windows service zip above.
                 rm -f "$f"
+                ;;
+              *.deb|*.rpm|*.zip|*.tar.gz)
+                # Agent install packages (and pre-built archives such as
+                # TunnelFly.zip) are published as-is.
                 ;;
               *)
                 chmod +x "$f" 2>/dev/null || true

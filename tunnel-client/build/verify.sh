@@ -29,7 +29,8 @@ echo "[4/7] generate Wails3 bindings"
 echo "[5/7] frontend type-check and build"
 (cd desktop/frontend && npm ci --no-audit --no-fund && npm run build)
 
-echo "[6/7] CLI cross-builds"
+echo "[6/7] CLI cross-builds + agent install packages"
+(cd build/agentpkg && go vet ./... && go test ./...)
 bash ./build/cli.sh
 
 echo "[7/7] Windows desktop GUI cross-build"

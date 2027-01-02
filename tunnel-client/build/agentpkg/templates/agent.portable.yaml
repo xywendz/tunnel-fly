@@ -1,0 +1,40 @@
+# TunnelFly 被控端 Agent 配置样例（Windows / macOS 命令行版）
+# 复制为 agent.yaml 后填写 server.address 与 client.token，再运行：
+#   tunnel-agent -config agent.yaml
+server:
+  address: "wss://tunnel.example.com:443"
+
+client:
+  # 客户端显示名称，留空使用主机名
+  name: ""
+  # 必填：配对 Token（未配置时启动报错）
+  token: "tkn_replace_with_a_random_secret"
+  heartbeat_interval: 15s
+  reconnect_min: 1s
+  reconnect_max: 30s
+
+# 可访问网段（按需取消注释并改为实际网段）
+# routes:
+#   - name: "office-lan"
+#     cidr: "192.168.1.0/24"
+#     port_policy: allow
+#     ports: "22,80,443,8080,3389"
+#     enabled: true
+
+# 访问端向本机推送文件时的接收配置
+# receive_dir 留空时：Windows 为 %USERPROFILE%\Downloads\TunnelFly，其他平台为 ./received
+file_transfer:
+  enabled: true
+  # receive_dir: "D:\\TunnelFly\\received"
+  max_file_size: 4294967296
+
+# P2P 直连文件传输（访问端优先直连，失败自动降级服务端中转）
+p2p:
+  enabled: true
+  listen_addr: "0.0.0.0:0"
+  public_endpoints: []
+  auto_nat_mapping: false
+
+logging:
+  level: info
+  # file: "agent.log"     # 留空仅输出到控制台
