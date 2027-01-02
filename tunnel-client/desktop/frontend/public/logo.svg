@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">TunnelFly Logo</title>
+  <desc id="desc">A paper plane flying out of a glowing tunnel portal on a rounded blue tile.</desc>
+  <defs>
+    <linearGradient id="tf-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3B82F6"/>
+      <stop offset="0.45" stop-color="#1D4ED8"/>
+      <stop offset="1" stop-color="#0F2A6B"/>
+    </linearGradient>
+    <radialGradient id="tf-glow" cx="0.42" cy="0.62" r="0.45">
+      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tf-portal" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#BAE6FD"/>
+    </linearGradient>
+    <linearGradient id="tf-inside" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0A1F52" stop-opacity="0.72"/>
+      <stop offset="1" stop-color="#0A1F52" stop-opacity="0.25"/>
+    </linearGradient>
+    <linearGradient id="tf-plane" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#DBEAFE"/>
+      <stop offset="0.5" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#FFFFFF"/>
+    </linearGradient>
+  </defs>
+
+  <!-- rounded tile -->
+  <rect x="24" y="24" width="976" height="976" rx="228" fill="url(#tf-bg)"/>
+  <rect x="24" y="24" width="976" height="976" rx="228" fill="url(#tf-glow)"/>
+
+  <!-- tunnel portal -->
+  <path d="M200,770 L200,520 A200,200 0 0 1 600,520 L600,770 Z"
+        fill="url(#tf-inside)" stroke="url(#tf-portal)" stroke-width="64" stroke-linejoin="round"/>
+  <path d="M286,770 L286,534 A114,114 0 0 1 514,534 L514,770"
+        fill="none" stroke="#7DD3FC" stroke-opacity="0.9" stroke-width="34" stroke-linecap="butt"/>
+
+  <!-- paper plane -->
+  <g stroke-linejoin="round">
+    <path d="M880,150 L340,339 L583,447 L691,690 Z" fill="#0F2A6B" stroke="#0F2A6B" stroke-width="44"/>
+    <path d="M880,150 L340,339 L583,447 L691,690 Z" fill="url(#tf-plane)"/>
+    <path d="M583,447 L880,150" fill="none" stroke="#BFDBFE" stroke-width="14" stroke-linecap="round"/>
+  </g>
+</svg>

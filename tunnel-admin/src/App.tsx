@@ -115,7 +115,7 @@ export default function App() {
     <div className="shell">
       <aside className={`sidebar ${menuOpen ? 'open' : ''}`}>
         <div className="brand">
-          <div className="brand-logo">T</div>
+          <img className="brand-logo" src="/logo.svg" alt="TunnelFly" />
           <div>
             <div className="brand-title">TunnelFly</div>
             <div className="brand-sub">Admin Console</div>

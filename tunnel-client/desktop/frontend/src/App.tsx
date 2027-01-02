@@ -669,7 +669,7 @@ export default function App() {
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand"><div className="brand-logo">T</div><div>
+        <div className="brand"><img className="brand-logo" src="/logo.svg" alt="TunnelFly" /><div>
           <div className="brand-title">TunnelFly</div><div className="brand-sub">Windows Desktop</div>
         </div></div>
         <nav className="nav">
